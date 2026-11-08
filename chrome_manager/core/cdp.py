@@ -3,13 +3,28 @@
 import json
 import time
 from urllib.parse import urlsplit
-from urllib.request import ProxyHandler, build_opener
+from urllib.request import (
+    HTTPDefaultErrorHandler, HTTPErrorProcessor, HTTPHandler, OpenerDirector, UnknownHandler,
+)
 from urllib.error import URLError
 
 import websocket
 
 from chrome_manager.utils.audit import step
 import logging
+
+
+def local_http_opener() -> OpenerDirector:
+    """Read local CDP HTTP endpoints without proxies, TLS stores or redirects.
+
+    build_opener() also constructs an HTTPSHandler and loads system certificates
+    on every probe. Those unused native SSL allocations inflate long-lived
+    managers' memory usage, even though the endpoints below are plain HTTP.
+    """
+    opener = OpenerDirector()
+    for handler in (HTTPHandler(), HTTPDefaultErrorHandler(), HTTPErrorProcessor(), UnknownHandler()):
+        opener.add_handler(handler)
+    return opener
 
 
 def local_endpoint(endpoint: str, port: int) -> str:
@@ -61,7 +76,7 @@ def probe_browser(port: int, timeout: float, expected_pid: int | None = None) ->
             raise TimeoutError('CDP browser deadline exceeded')
         return value
 
-    opener = build_opener(ProxyHandler({}))
+    opener = local_http_opener()
     hosts = ['127.0.0.1', '[::1]']
     # Try the two loopback addresses directly. On Windows, per-process socket
     # enumeration scans the system TCP table; under load it consumed 1-5s of a

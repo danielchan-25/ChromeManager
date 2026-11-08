@@ -115,7 +115,8 @@ def relay():
     ensure_data_directories(settings)
     db = Database(settings.database_path)
     db.initialize()
-    configure_logging(settings.data_root / 'logs/relay', settings.log_max_size_mb, settings.log_backup_count)
+    configure_logging(settings.data_root / 'logs/relay', settings.log_max_size_mb, settings.log_backup_count,
+                      diagnostic_level=settings.diagnostic_level)
     with service_lock(settings.data_root / 'data/relay'):
         async def run():
             daemon = CdpRelay(db, settings)

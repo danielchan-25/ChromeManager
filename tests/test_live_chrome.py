@@ -32,7 +32,11 @@ def runtime(tmp_path):
     ensure_data_directories(settings)
     db = Database(settings.database_path); db.initialize()
     profiles = ProfileManager(db, tmp_path / 'profiles')
-    chrome = ChromeService(db, settings)
+    # Test-owned information tabs must never poll the production manager.
+    with socket.socket() as reserved:
+        reserved.bind(('127.0.0.1', 0))
+        isolated_web_port = reserved.getsockname()[1]
+    chrome = ChromeService(db, settings, web_port=isolated_web_port)
     processes = ProcessManager(db, 10, settings)
     loop = asyncio.new_event_loop()
     relay = CdpRelay(db, settings, interval=.1)
@@ -112,7 +116,7 @@ def test_live_autonomous_restart_is_reattached(runtime):
     # Chrome's desktop restart handler is a headed feature; exercise the actual
     # production mode under Xvfb, rather than expecting headless to relaunch.
     assert os.environ.get('DISPLAY'), 'Run Linux live tests with xvfb-run -a'
-    chrome = ChromeService(db, replace(settings, headless=False))
+    chrome = ChromeService(db, replace(settings, headless=False), web_port=runtime[3].web_port)
     p = create(profiles, 'restart')
     old = chrome.start(p)
     with db.read() as c:
@@ -157,3 +161,30 @@ def test_live_autonomous_restart_is_reattached(runtime):
         pytest.fail('Chrome replacement process was not adopted')
     assert public_ready(p.cdp_port, new)['product']
     assert profiles.show(p.name).status == 'running'
+
+
+def test_live_software_webgl_draws_pixels(runtime):
+    settings, database, profiles, original_service, _, _ = runtime
+    chrome = ChromeService(database, replace(settings, rendering='software'), original_service.web_port)
+    profile = create(profiles, 'software-rendering')
+    pid = chrome.start(profile)
+    assert public_ready(profile.cdp_port, pid)['product']
+    with database.read() as connection:
+        port = connection.execute('SELECT cdp_port FROM runtime_sessions WHERE pid=?', (pid,)).fetchone()[0]
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(f'http://127.0.0.1:{port}/json/list', timeout=3) as response:
+        pages = json.load(response)
+    endpoint = next(page['webSocketDebuggerUrl'] for page in pages if page['type'] == 'page')
+    result = command(endpoint, port, 'Runtime.evaluate', timeout=8, params={
+        'expression': """['webgl','webgl2'].map(type => {
+            const canvas=document.createElement('canvas'); canvas.width=2; canvas.height=2;
+            const gl=canvas.getContext(type,{preserveDrawingBuffer:true});
+            if(!gl) return {type,available:false};
+            gl.clearColor(.25,.5,.75,1); gl.clear(gl.COLOR_BUFFER_BIT);
+            const pixel=new Uint8Array(4); gl.readPixels(0,0,1,1,gl.RGBA,gl.UNSIGNED_BYTE,pixel);
+            const result={type,available:true,pixel:Array.from(pixel),error:gl.getError()};
+            gl.getExtension('WEBGL_lose_context')?.loseContext(); return result;
+        })""", 'returnByValue': True,
+    })['result']['value']
+    assert len(result) == 2
+    assert all(value['available'] and value['error'] == 0 and value['pixel'] == [64,128,191,255] for value in result)

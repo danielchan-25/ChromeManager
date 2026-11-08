@@ -8,12 +8,11 @@ import logging
 import time
 from threading import Event, Lock, Thread
 from urllib.parse import urlsplit, urlunsplit
-from urllib.request import ProxyHandler, build_opener
 from urllib.error import URLError
 
 import websocket
 
-from chrome_manager.core.cdp import local_endpoint, probe_browser
+from chrome_manager.core.cdp import local_endpoint, local_http_opener, probe_browser
 
 from chrome_manager.db.database import Database
 from chrome_manager.utils.audit import event, operation, step
@@ -69,7 +68,7 @@ class CdpMonitor:
 
     @staticmethod
     def _targets(port: int, timeout: float) -> list[dict[str, object]]:
-        opener = build_opener(ProxyHandler({}))
+        opener = local_http_opener()
         with step('cdp.http.targets', failure_level=logging.DEBUG, port=port) as result:
             deadline = time.monotonic() + timeout
             try:
@@ -221,6 +220,7 @@ class CdpMonitor:
         return profile_id, result
 
     def check_once(self) -> dict[int, dict[str, object]]:
+        started = time.perf_counter()
         running = self._running()
         if not running:
             with self._lock:
@@ -247,6 +247,10 @@ class CdpMonitor:
                 )
             if result["state"] == "ok" and previous.get(profile_id, {}).get("state") == "failed":
                 logging.getLogger("chrome_manager.cdp").info("实例 %s 的 CDP 已恢复", profile_id)
+        event('cdp.health_check.summary', level=logging.INFO, instance_count=len(results),
+              healthy_count=sum(result['state'] == 'ok' for result in results.values()),
+              failed_count=sum(result['state'] == 'failed' for result in results.values()),
+              duration_ms=round((time.perf_counter() - started) * 1000, 2))
         return results
 
     def start(self) -> None:

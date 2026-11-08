@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -8,6 +9,9 @@ from fastapi.testclient import TestClient
 from chrome_manager.utils.audit import event, operation, step
 from chrome_manager.utils.logger import configure_logging
 from chrome_manager.web import create_app
+from chrome_manager.core.cdp_monitor import CdpMonitor
+from chrome_manager.db.database import Database
+import websocket
 
 
 def read_events(path):
@@ -15,7 +19,7 @@ def read_events(path):
 
 
 def test_failure_traceback_context_and_sensitive_details(tmp_path):
-    logger = configure_logging(tmp_path, 1, 1)
+    logger = configure_logging(tmp_path, 1, 1, diagnostic_level='DEBUG')
     try:
         with pytest.raises(RuntimeError):
             with operation('browser.start', request_id='request-a', profile_id=4, port=9600):
@@ -46,7 +50,7 @@ def test_failure_traceback_context_and_sensitive_details(tmp_path):
 
 
 def test_concurrent_context_survives_threads_and_nested_operations(tmp_path):
-    logger = configure_logging(tmp_path, 1, 1)
+    logger = configure_logging(tmp_path, 1, 1, diagnostic_level='DEBUG')
     async def check(profile_id):
         with operation('cdp.check', profile_id=profile_id):
             await asyncio.sleep(0)
@@ -71,6 +75,8 @@ def test_concurrent_context_survives_threads_and_nested_operations(tmp_path):
 
 def test_http_correlation_records_errors_without_request_secrets(tmp_path, monkeypatch):
     monkeypatch.setenv('CHROME_MANAGER_DATA_ROOT', str(tmp_path))
+    (tmp_path / 'config').mkdir()
+    (tmp_path / 'config/settings.toml').write_text('[logging]\ndiagnostic_level="DEBUG"\n', encoding='utf-8')
     app = create_app()
     @app.get('/test-error')
     def fail():
@@ -89,7 +95,7 @@ def test_http_correlation_records_errors_without_request_secrets(tmp_path, monke
 
 
 def test_diagnostics_rotate_at_configured_size(tmp_path):
-    logger = configure_logging(tmp_path, 1, 1)
+    logger = configure_logging(tmp_path, 1, 1, diagnostic_level='DEBUG')
     try:
         for _ in range(3):
             event('large', detail='x' * 600_000)
@@ -102,3 +108,69 @@ def test_diagnostics_rotate_at_configured_size(tmp_path):
         for handler in list(logger.handlers):
             logger.removeHandler(handler)
             handler.close()
+
+
+@pytest.mark.parametrize('diagnostic_level', ['INFO', 'DEBUG'])
+def test_cdp_checks_emit_one_summary_and_optional_step_details(tmp_path, monkeypatch, diagnostic_level):
+    configure_logging(tmp_path, 1, 1, diagnostic_level=diagnostic_level)
+    monitor = CdpMonitor(Database(tmp_path / 'unused.sqlite3'))
+    monkeypatch.setattr(monitor, '_running', lambda: [(1, 9600, 123), (2, 9601, 456)])
+    monkeypatch.setattr('chrome_manager.core.cdp_monitor.probe_browser', Mock(return_value={}))
+    monkeypatch.setattr(monitor, '_probe_pages', AsyncMock(return_value=[]))
+    for _ in range(3):
+        assert all(result['state'] == 'ok' for result in monitor.check_once().values())
+    records = [record for record in read_events(tmp_path / 'diagnostics.jsonl')
+               if record['event'].startswith('cdp.')]
+    summaries = [record for record in records if record['event'] == 'cdp.health_check.summary']
+    assert len(summaries) == 3
+    assert all(record['level'] == 'INFO' and record['instance_count'] == 2
+               and record['healthy_count'] == 2 and record['failed_count'] == 0
+               and record['duration_ms'] >= 0 for record in summaries)
+    assert all('url' not in record and 'failed_pages' not in record for record in summaries)
+    if diagnostic_level == 'INFO':
+        assert records == summaries
+    else:
+        assert sum(record['event'] == 'cdp.health_check.begin' for record in records) == 6
+        assert sum(record['event'] == 'cdp.health_check.completed' for record in records) == 6
+
+
+@pytest.mark.parametrize('failure_stage', ['browser', 'page'])
+def test_info_logging_keeps_failed_cdp_tracebacks_and_redacts_secrets(tmp_path, monkeypatch, failure_stage):
+    configure_logging(tmp_path, 1, 1)
+    monitor = CdpMonitor(Database(tmp_path / 'unused.sqlite3'))
+    monkeypatch.setattr(monitor, '_running', lambda: [(1, 9600, 123)])
+    if failure_stage == 'browser':
+        monkeypatch.setattr('chrome_manager.core.cdp_monitor.probe_browser',
+                            Mock(side_effect=ValueError('password=private-error')))
+    else:
+        monkeypatch.setattr('chrome_manager.core.cdp_monitor.probe_browser', Mock(return_value={}))
+        monkeypatch.setattr(monitor, '_targets', lambda *args: [{
+            'id': 'task', 'type': 'page',
+            'url': 'https://user:private-password@host/path?token=private-query#private-fragment',
+            'webSocketDebuggerUrl': 'ws://127.0.0.1:9600/devtools/page/task',
+        }])
+        monkeypatch.setattr(websocket, 'create_connection',
+                            Mock(side_effect=websocket.WebSocketTimeoutException('token=private-error')))
+    assert monitor.check_once()[1]['state'] == 'failed'
+    output = (tmp_path / 'diagnostics.jsonl').read_text(encoding='utf-8')
+    assert 'private-' not in output
+    records = read_events(tmp_path / 'diagnostics.jsonl')
+    failures = [record for record in records if record['event'] in {'cdp.health_check.error', 'cdp.page.failed'}]
+    assert len(failures) == 1
+    assert failures[0]['level'] in {'WARNING', 'ERROR'}
+    assert failures[0]['profile_id'] == 1 and failures[0]['port'] == 9600
+    assert 'Traceback' in failures[0]['traceback']
+    assert records[-1]['event'] == 'cdp.health_check.summary' and records[-1]['failed_count'] == 1
+
+
+def test_logging_defaults_to_info_and_rejects_invalid_diagnostic_levels(tmp_path):
+    logger = configure_logging(tmp_path, 1, 1)
+    assert logger.getEffectiveLevel() == logging.INFO
+    event('suppressed.detail', password='private-password')
+    event('visible.warning', level=logging.WARNING, password='private-password')
+    output = (tmp_path / 'diagnostics.jsonl').read_text(encoding='utf-8')
+    assert 'suppressed.detail' not in output and 'visible.warning' in output
+    assert 'private-password' not in output
+    with pytest.raises(ValueError, match='INFO or DEBUG'):
+        configure_logging(tmp_path, 1, 1, diagnostic_level='WARNING')
+    assert logger.getEffectiveLevel() == logging.INFO

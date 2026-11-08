@@ -3,10 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="frontend-revision" content="{{ request.state.frontend_revision }}">
 {% set display_name = (profile.project_name or '未命名项目') ~ ' + ' ~ (profile.platform or '未指定平台') %}
 <title>{{ display_name }} · ChromeManager</title>
-<link rel="stylesheet" href="/static/app.css?v=20261029-no-metrics">
-<script src="/static/app.js?v=20261029-no-metrics" defer></script>
+<link rel="stylesheet" href="/static/app.css?v={{ request.state.frontend_revision }}">
+<script src="/static/app.js?v={{ request.state.frontend_revision }}" defer></script>
 </head>
 <body class="console-page">
 {% set status_text = {'running': '运行中', 'stopped': '已停止', 'starting': '启动中', 'stopping': '停止中', 'failed': '启动失败'}.get(profile.status, profile.status) %}

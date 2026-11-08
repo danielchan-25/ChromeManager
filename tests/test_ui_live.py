@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from chrome_manager.core.backup_manager import BackupManager
 from chrome_manager.core.profile_manager import ProfileManager
 from chrome_manager.db.database import Database
-from chrome_manager.web import create_app
+from chrome_manager.web import FrontendRevision, create_app
 
 pytestmark = pytest.mark.skipif(sys.platform != 'linux' or os.environ.get('CHROME_MANAGER_LIVE_TEST') != '1',
                                 reason='Opt-in real Linux Chrome UI tests')
@@ -35,7 +35,8 @@ def console(tmp_path, monkeypatch):
     root = Path(__file__).resolve().parents[1]
     api = {'checked_at': int(time.time()),
            'instances': {str(p.id): {'status': 'stopped'} for p in [first, second]},
-           'runtime': {}, 'cdp': {}, 'warning': None}
+           'runtime': {}, 'cdp': {}, 'warning': None,
+           'frontend_revision': client.get('/api/status').json()['frontend_revision']}
     actions, errors = [], []
     def route(request):
         path = urlsplit(request.request.url).path
@@ -154,4 +155,68 @@ def test_mobile_dialog_keyboard_focus_and_layout(console):
     page.keyboard.press('Escape')
     expect(page.locator('#new-profile')).to_be_hidden()
     expect(page.locator('#new-profile-button')).to_be_focused()
+    assert errors == []
+
+
+def test_console_update_notice_preserves_pending_form_choices(console):
+    from playwright.sync_api import expect
+    page, _, errors, first, second = console
+    consent = page.locator('#restore-form [name=confirmed]')
+    consent.check()
+    page.locator('#new-profile-button').click()
+    project = page.locator('#new-profile input[name=project_name]')
+    project.fill('尚未保存的项目')
+    navigations = []
+    page.on('framenavigated', lambda frame: navigations.append(frame.url) if frame == page.main_frame else None)
+    page.route('**/api/status', lambda route: route.fulfill(json={
+        'frontend_revision': 'new-revision', 'checked_at': int(time.time()),
+        'instances': {str(first.id): {'status': 'stopped'}, str(second.id): {'status': 'stopped'}},
+        'runtime': {}, 'cdp': {}, 'warning': None,
+    }))
+    with page.expect_response('**/api/status'):
+        page.clock.fast_forward(10000)
+    expect(page.locator('#frontend-update-notice')).to_be_visible()
+    expect(project).to_have_value('尚未保存的项目')
+    expect(consent).to_be_checked()
+    assert navigations == []
+    assert errors == []
+
+
+def test_edit_page_update_notice_preserves_unsaved_input(console):
+    from playwright.sync_api import expect
+    page, _, errors, first, _ = console
+    page.goto(f'http://console.test/profiles/{first.name}/edit')
+    project = page.locator('input[name=project_name]')
+    project.fill('未提交的修改')
+    navigations = []
+    page.on('framenavigated', lambda frame: navigations.append(frame.url) if frame == page.main_frame else None)
+    page.route('**/api/status', lambda route: route.fulfill(json={'frontend_revision': 'new-revision'}))
+    with page.expect_response('**/api/status'):
+        page.clock.fast_forward(10000)
+    expect(page.locator('#frontend-update-notice')).to_be_visible()
+    expect(project).to_have_value('未提交的修改')
+    assert navigations == []
+    assert errors == []
+
+
+def test_readonly_info_page_reloads_once_after_frontend_update(console, monkeypatch):
+    from playwright.sync_api import expect
+    page, _, errors, first, _ = console
+    page.goto(f'http://console.test/profiles/{first.name}')
+    revision = 'f' * 16
+    assert page.locator('meta[name=frontend-revision]').get_attribute('content') != revision
+    monkeypatch.setattr(FrontendRevision, 'current', lambda self: revision)
+    page.route('**/api/status', lambda route: route.fulfill(json={
+        'frontend_revision': revision, 'checked_at': int(time.time()),
+        'instances': {str(first.id): {'status': 'stopped'}}, 'warning': None,
+    }))
+    navigations = []
+    page.on('framenavigated', lambda frame: navigations.append(frame.url) if frame == page.main_frame else None)
+    with page.expect_navigation(wait_until='domcontentloaded'):
+        page.clock.fast_forward(5000)
+    expect(page.locator('meta[name=frontend-revision]')).to_have_attribute('content', revision)
+    with page.expect_response('**/api/status'):
+        page.clock.fast_forward(5000)
+    expect(page.locator('#profile-refresh-warning')).to_be_empty()
+    assert navigations == [f'http://console.test/profiles/{first.name}']
     assert errors == []

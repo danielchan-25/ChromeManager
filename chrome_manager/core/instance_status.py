@@ -7,6 +7,7 @@ from threading import Event, Lock, Thread
 import time
 
 from chrome_manager.core.process_manager import ProcessManager
+from chrome_manager.core.log_rotation import ProfileLogRotator
 from chrome_manager.utils.audit import operation
 
 
@@ -21,14 +22,26 @@ class StatusSynchronizer:
         self.warning = None
         self.stop_event = Event()
         self.thread = None
+        self.log_rotator = ProfileLogRotator(self.processes.settings)
+        self._last_log_maintenance = None
 
     def refresh(self):
         with operation('instances.synchronize', level=logging.DEBUG):
             self.processes.reconcile()
-            self.processes.recover_restarted(self.profiles.list())
+            profile_list = self.profiles.list()
+            self.processes.recover_restarted(profile_list)
         with self.lock:
             self.checked_at = time.time()
             self.warning = None
+        # File maintenance is independent from lifecycle health. In particular,
+        # a full/unwritable log directory must not make live browsers look stale.
+        now = time.monotonic()
+        if self._last_log_maintenance is None or now - self._last_log_maintenance >= 60:
+            self._last_log_maintenance = now
+            try:
+                self.log_rotator.maintain(profile.id for profile in profile_list)
+            except Exception:
+                logging.getLogger('chrome_manager.logs').warning('Chrome 日志维护失败，下轮重试', exc_info=True)
 
     def snapshot(self):
         with self.lock:

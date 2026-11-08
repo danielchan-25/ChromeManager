@@ -23,7 +23,7 @@ from chrome_manager.core.linux_runtime import SystemdProcess
 from chrome_manager.db.database import Database
 from chrome_manager.db.repository import Profile, ProfileRepository
 from chrome_manager.utils.audit import event, operation, step
-from logging.handlers import RotatingFileHandler
+from chrome_manager.core.log_rotation import prepare_profile_logs
 
 
 class ChromeStartError(RuntimeError):
@@ -152,6 +152,10 @@ class ChromeService:
             arguments.append('--headless=new')
         if not self.settings.sandbox:
             arguments.append('--no-sandbox')
+        if self.settings.rendering == 'software':
+            arguments.extend(['--use-gl=angle', '--use-angle=swiftshader'])
+        elif self.settings.rendering != 'auto':
+            raise ChromeStartError('browser.rendering 必须为 auto 或 software')
         arguments.append(f"http://127.0.0.1:{self.web_port}/profiles/{quote(profile.name, safe='')}")
         if profile.default_url:
             arguments.extend(url.strip() for url in profile.default_url.split(",") if url.strip())
@@ -159,18 +163,7 @@ class ChromeService:
 
 
     def prepare_logs(self, profile: Profile) -> tuple[Path, Path]:
-        log_path = self.settings.data_root / 'logs' / 'profiles' / str(profile.id) / 'chrome.log'
-        native_path = log_path.with_name('chrome_debug.log')
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        for path in (log_path, native_path):
-            rotation = RotatingFileHandler(path, maxBytes=self.settings.log_max_size_mb * 1024 * 1024,
-                                          backupCount=self.settings.log_backup_count, encoding='utf-8')
-            try:
-                if path.stat().st_size >= rotation.maxBytes or (path == native_path and path.stat().st_size > 0):
-                    rotation.doRollover()
-            finally:
-                rotation.close()
-        return log_path, native_path
+        return prepare_profile_logs(self.settings, profile.id)
 
     def _find_chrome(self) -> Path:
         candidates = []

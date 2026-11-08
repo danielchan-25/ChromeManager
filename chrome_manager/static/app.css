@@ -17,9 +17,8 @@ input[type="checkbox"] { width: auto; margin: 0; accent-color: #0055bb; }
 textarea { resize: vertical; min-height: 64px; }
 code { font-family: Consolas, "Courier New", monospace; font-size: 12px; }
 [hidden] { display: none !important; }
-.workspace { width: 100%; max-width: 1920px; margin: 0 auto; padding-bottom: calc(var(--detail-dock-height, 180px) + 12px); }
-.instances-column, .details-dock { min-width: 0; }
-html { scroll-padding-bottom: calc(var(--detail-dock-height, 0px) + 12px); }
+.workspace { width: 100%; max-width: 1920px; margin: 0 auto; }
+.instances-column, .instance-details { min-width: 0; }
 .page-header { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 14px; margin-bottom: 6px; }
 .data-status, .subtle, .table-footnote, .page-footer { font-size: 12px; color: #555; }
 .summary-strip { display: flex; flex-wrap: wrap; gap: 2px 20px; border-top: 1px solid #888; border-bottom: 1px solid #888; padding: 5px 0; line-height: 1.8; }
@@ -53,22 +52,22 @@ th { background: #ddd; font-weight: normal; }
 .table-footnote { margin-top: 6px; }
 .health-warning { font-size: 12px; overflow-wrap: anywhere; }
 .health-warning:empty { display: none; }
-.details-dock { position: fixed; inset: auto 0 0; z-index: 10; max-height: 45dvh; overflow-y: auto; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 8px 20px; padding: 8px max(8px, calc((100vw - 1904px) / 2)) calc(8px + env(safe-area-inset-bottom)); border-top: 1px solid #888; background: #fafafa; }
+.instance-details { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: start; gap: 8px 20px; margin-top: 12px; padding: 10px; border: 1px solid #888; background: #fafafa; }
 .detail-panel { min-width: 0; overflow-wrap: anywhere; }
 .detail-panel > h2 { line-height: 1.5; }
-.details-dock #detail-content { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 20px; }
-.details-dock .detail-status { grid-column: 1; grid-row: 1; margin: 4px 0; }
-.details-dock .info-grid { grid-column: 1; grid-row: 2; display: flex; flex-wrap: wrap; gap: 2px 20px; margin: 2px 0; border: 0; padding: 0; }
-.details-dock .info-grid > div { justify-content: flex-start; gap: 6px; }
-.details-dock .description { grid-column: 1; grid-row: 3; margin: 3px 0; }
-.details-dock .command-row { grid-column: 2; grid-row: 1 / 3; justify-content: flex-end; align-self: start; margin-top: 4px; }
-.details-dock .secondary-actions { grid-column: 2; grid-row: 3; justify-content: flex-end; margin-top: 3px; }
-.details-dock #detail-cdp-reason { grid-column: 1 / -1; grid-row: 4; }
-.details-dock .restore-form { grid-column: 1 / -1; grid-row: 5; display: flex; flex-wrap: wrap; align-items: center; }
-.details-dock .restore-form select { margin: 0; }
-.dock-help { max-width: 250px; font-size: 12px; }
-.dock-help summary { cursor: pointer; color: #0055bb; line-height: 1.75; }
-.dock-help p { font-size: 12px; }
+.instance-details #detail-content { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 20px; }
+.instance-details .detail-status { grid-column: 1; grid-row: 1; margin: 4px 0; }
+.instance-details .info-grid { grid-column: 1; grid-row: 2; display: flex; flex-wrap: wrap; gap: 2px 20px; margin: 2px 0; border: 0; padding: 0; }
+.instance-details .info-grid > div { justify-content: flex-start; gap: 6px; }
+.instance-details .description { grid-column: 1; grid-row: 3; margin: 3px 0; }
+.instance-details .command-row { grid-column: 2; grid-row: 1 / 3; justify-content: flex-end; align-self: start; margin-top: 4px; }
+.instance-details .secondary-actions { grid-column: 2; grid-row: 3; justify-content: flex-end; margin-top: 3px; }
+.instance-details #detail-cdp-reason { grid-column: 1 / -1; grid-row: 4; }
+.instance-details .restore-form { grid-column: 1 / -1; grid-row: 5; display: flex; flex-wrap: wrap; align-items: center; }
+.instance-details .restore-form select { margin: 0; }
+.details-help { max-width: 250px; font-size: 12px; }
+.details-help summary { cursor: pointer; color: #0055bb; line-height: 1.75; }
+.details-help p { font-size: 12px; }
 .detail-status { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 12px; margin: 7px 0; }
 .status-lamp { display: inline-block; width: 7px; height: 7px; border: 1px solid #777; background: #ccc; flex: 0 0 auto; }
 .status-lamp.running { background: #008000; border-color: #006000; }
@@ -121,11 +120,11 @@ th { background: #ddd; font-weight: normal; }
 .info-table code { overflow-wrap: anywhere; }
 .proxy-toggle { flex-direction: row !important; align-items: center; }
 @media (max-width: 800px) {
-  .details-dock { grid-template-columns: minmax(0, 1fr); max-height: 50dvh; gap: 4px; padding: 6px 8px calc(6px + env(safe-area-inset-bottom)); }
-  .details-dock #detail-content { grid-template-columns: minmax(0, 1fr); }
-  .details-dock .command-row, .details-dock .secondary-actions { grid-column: 1; grid-row: auto; justify-content: flex-start; margin-top: 6px; }
-  .details-dock #detail-cdp-reason, .details-dock .restore-form { grid-row: auto; }
-  .dock-help { max-width: none; }
+  .instance-details { grid-template-columns: minmax(0, 1fr); gap: 4px; padding: 8px; }
+  .instance-details #detail-content { grid-template-columns: minmax(0, 1fr); }
+  .instance-details .command-row, .instance-details .secondary-actions { grid-column: 1; grid-row: auto; justify-content: flex-start; margin-top: 6px; }
+  .instance-details #detail-cdp-reason, .instance-details .restore-form { grid-row: auto; }
+  .details-help { max-width: none; }
 }
 @media (max-width: 600px) {
   body { margin: 6px; }

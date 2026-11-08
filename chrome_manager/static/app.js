@@ -1,4 +1,19 @@
 const scrollKey = "chrome-manager:restore-scroll";
+const loadedFrontendRevision = document.querySelector('meta[name="frontend-revision"]')?.content;
+let frontendReloading = false;
+
+function checkFrontendRevision(payload, readonly = false) {
+  const revision = payload.frontend_revision;
+  if (!loadedFrontendRevision || typeof revision !== 'string' || !revision || revision === loadedFrontendRevision) return false;
+  if (readonly) {
+    frontendReloading = true;
+    window.location.reload();
+    return true;
+  }
+  const notice = document.getElementById('frontend-update-notice');
+  if (notice) notice.hidden = false;
+  return false;
+}
 
 document.addEventListener("submit", (event) => {
   if (event.target instanceof HTMLFormElement && event.target.hasAttribute("data-preserve-scroll")) {
@@ -74,15 +89,6 @@ let selectedDesktopProfile = desktopProfiles.find((profile) => String(profile.id
 
 const detail = (id) => document.getElementById(id);
 const statusLabels = { running: "运行中", stopped: "已停止", starting: "启动中", stopping: "停止中", failed: "启动失败", maintenance: "数据维护中" };
-
-// Reserve the dock's actual height so the final table row can scroll above it.
-const detailsDock = detail('instance-details');
-if (detailsDock) {
-  const reserveDockSpace = () => document.documentElement.style.setProperty(
-    '--detail-dock-height', `${Math.ceil(detailsDock.getBoundingClientRect().height)}px`);
-  reserveDockSpace();
-  new ResizeObserver(reserveDockSpace).observe(detailsDock);
-}
 
 function actionPath(profile, action) {
   const path = `/profiles/${encodeURIComponent(profile.name)}/${action}`;
@@ -197,9 +203,10 @@ if (desktopProfilesNode) {
     refreshPending = true;
     const health = document.getElementById("status-warning");
     try {
-      const response = await fetch("/api/status", {signal: AbortSignal.timeout(8000)});
+      const response = await fetch("/api/status", {cache: 'no-store', signal: AbortSignal.timeout(8000)});
       if (!response.ok) throw new Error("status refresh failed");
       const payload = await response.json();
+      checkFrontendRevision(payload);
       desktopProfiles.forEach(profile => {
         const instance = payload.instances?.[String(profile.id)];
         if (instance) Object.assign(profile, {status: instance.status || profile.status});
@@ -286,6 +293,7 @@ if (infoView) {
       const response = await fetch('/api/status', {cache: 'no-store', signal: AbortSignal.timeout(8000)});
       if (!response.ok) throw new Error('Status unavailable');
       const payload = await response.json();
+      if (checkFrontendRevision(payload, true)) return;
       const instance = payload.instances?.[infoView.dataset.profileId];
       if (!instance || Date.now() / 1000 - payload.checked_at > 30) throw new Error('Stale status');
       infoView.querySelector('.detail-status strong').textContent = statusLabels[instance.status] || instance.status;
@@ -294,8 +302,21 @@ if (infoView) {
     } catch {
       warning.textContent = '状态未更新：无法获取最新状态，正在重试';
     } finally {
-      window.setTimeout(refreshInfo, 5000);
+      if (!frontendReloading) window.setTimeout(refreshInfo, 5000);
     }
   };
   refreshInfo();
+} else if (!desktopProfilesNode && loadedFrontendRevision && document.getElementById('frontend-update-notice')) {
+  // An edit form has no lifecycle poll: show updates without discarding input.
+  const checkEditorVersion = async () => {
+    try {
+      const response = await fetch('/api/status', {cache: 'no-store', signal: AbortSignal.timeout(8000)});
+      if (response.ok) checkFrontendRevision(await response.json());
+    } catch {
+      // A service restart must not interrupt editing; the next poll retries.
+    } finally {
+      window.setTimeout(checkEditorVersion, 10000);
+    }
+  };
+  window.setTimeout(checkEditorVersion, 10000);
 }

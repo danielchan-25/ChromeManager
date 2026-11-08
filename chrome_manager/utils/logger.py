@@ -83,10 +83,15 @@ class SensitiveDataFilter(logging.Filter):
         return True
 
 
-def configure_logging(log_directory: Path, max_size_mb: int, backup_count: int) -> logging.Logger:
+def configure_logging(log_directory: Path, max_size_mb: int, backup_count: int, *,
+                      diagnostic_level: str = 'INFO') -> logging.Logger:
+    """Keep routine logs concise; opt into detailed step diagnostics with DEBUG."""
+    if not isinstance(diagnostic_level, str) or diagnostic_level.upper() not in {'INFO', 'DEBUG'}:
+        raise ValueError('diagnostic_level must be INFO or DEBUG')
+    level = getattr(logging, diagnostic_level.upper())
     log_directory.mkdir(parents=True, exist_ok=True)
     logger = logging.getLogger("chrome_manager")
-    logger.setLevel(logging.DEBUG)
+    logger.setLevel(level)
     for old_handler in list(logger.handlers):
         logger.removeHandler(old_handler)
         old_handler.close()
@@ -119,10 +124,10 @@ def configure_logging(log_directory: Path, max_size_mb: int, backup_count: int) 
     )
     diagnostic.addFilter(context_filter)
     diagnostic.setFormatter(DiagnosticFormatter())
-    diagnostic.setLevel(logging.DEBUG)
+    diagnostic.setLevel(level)
     logger.addHandler(diagnostic)
-    logger.info('日志系统已初始化：run_id=%s，详细日志=%s，单文件上限=%sMB，保留副本=%s',
-                run_id, log_directory / 'diagnostics.jsonl', max_size_mb, backup_count)
+    logger.info('日志系统已初始化：run_id=%s，诊断级别=%s，详细日志=%s，单文件上限=%sMB，保留副本=%s',
+                run_id, diagnostic_level.upper(), log_directory / 'diagnostics.jsonl', max_size_mb, backup_count)
     return logger
 
 

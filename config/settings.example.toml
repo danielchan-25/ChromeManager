@@ -2,6 +2,7 @@
 chrome_path = "/usr/bin/google-chrome-stable"
 headless = false
 sandbox = true
+rendering = "auto"
 
 [cdp]
 bind_address = "0.0.0.0"
@@ -20,6 +21,7 @@ bind_address = "0.0.0.0"
 [logging]
 max_size_mb = 10
 backup_count = 10
+diagnostic_level = "INFO"
 
 [desktop]
 enabled = true

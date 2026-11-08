@@ -83,6 +83,8 @@ bash scripts/cm.sh profile-autostart profile-9610 --enable
 
 正式安装默认启用 `[desktop] enabled=true, port=5900`；已有安装需补充配置并启用 `chromemanager-desktop` 用户服务。此服务运行 x11vnc，**仅监听本机回环地址**，浏览器通过管理页面同源 WebSocket 转发，沿用当前 LAN 无密码控制台的访问方式，无需对外开放 VNC 端口或安装客户端。noVNC 静态资源由系统包本地提供，无外部 CDN。禁用桌面或启用 headless 时，查看页会显示原因。
 
+只读实例信息页会检测页面版本，程序升级后自动刷新。管理主页和编辑页只提示有更新，保留正在填写的内容，由用户完成操作后刷新。
+
 ```toml
 [desktop]
 enabled = true
@@ -90,6 +92,10 @@ port = 5900
 ```
 
 Xvfb 与网页桌面不负责解锁密钥环。凭据保存需要可用的 D-Bus 与 GNOME Keyring/兼容 secret service，并验证重启后的解锁方式。首版不自动设置无密码密钥环，也不以 `--password-store=basic` 绕过凭据保护。前台激活只在 X11 + wmctrl 下提供；Wayland 不承诺同样的窗口控制。可配置 `browser.headless=true` 供无人值守流程使用，但须另行验证网站登录与验证码。
+
+没有可用 GPU、网站无法创建 WebGL 上下文时，可在已有配置的 `[browser]` 段中设置 `rendering = "software"`。它使用 [Chromium 的 SwANGLE 软件渲染模式](https://chromium.googlesource.com/chromium/src/+/main/docs/gpu/swiftshader.md)，由 CPU 绘制，已验证 WebGL 1/2 像素输出；适合已确认需要该模式的网站。默认 `rendering = "auto"` 由 Chrome 选择渲染方式。软件渲染会增加 CPU 开销，使用前应评估网站内容与性能需求。
+
+渲染方式在实例下次启动时生效；修改配置不会自动重启现有实例。该模式保留既有 sandbox 设置，不添加绕过 GPU 黑名单或禁用 GPU sandbox 的参数。
 
 ## 调用与网络
 
@@ -104,14 +110,16 @@ Xvfb 与网页桌面不负责解锁密钥环。凭据保存需要可用的 D-Bus
 
 ## 日志与排错
 
-- `logs/diagnostics.jsonl`：Web 操作和健康检查的关联步骤。
+- `logs/diagnostics.jsonl`：Web 操作、CDP 检查摘要与失败诊断。
 - `logs/chrome_manager.log`、`logs/error.log`：管理服务摘要及错误。
 - `logs/relay/diagnostics.jsonl`：转发监听与错误，不记录 CDP 消息正文。
 - `logs/profiles/<ID>/chrome.log`、`chrome_debug.log`：浏览器输出及原生日志。
 - `data/cdp-lan-status.json`：转发心跳和逐端口状态，过期不会当作健康。
 - systemd journal：服务退出码、启动失败、恢复过程；Linux OOM 另查系统日志。
 
-程序日志按配置轮转，浏览器原生文件仅在受管启动前轮转。运行很久的 Chrome 原生日志仍需观察磁盘增长，停止实例后归档，不对正在使用的 Profile 做在线文件复制。
+`[logging] diagnostic_level = "INFO"` 默认只保留摘要、警告与错误；临时设为 `"DEBUG"` 并重启管理服务可记录完整关联步骤。每轮正常 CDP 检查只记一条摘要，失败保留异常堆栈与脱敏处理。
+
+程序日志按 `logging.max_size_mb` 和 `logging.backup_count` 轮转；Chrome 的两个日志文件还会在运行期间每 60 秒检查一次，超过阈值后归档并清空原文件，保留浏览器已经打开的文件句柄和进程。维护仅处理正式实例的已知日志文件，不采集 CPU/内存或保存资源走势。日志轮转使用 copytruncate，文件持续写入时存在很短的复制/截断竞态；无法追上持续写入时会延后再试。浏览器 Profile 的备份仍须使用管理器的停止实例后备份流程。
 
 ## 测试与开发
 

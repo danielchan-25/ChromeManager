@@ -41,7 +41,7 @@ def test_browser_probe_rejects_wrong_pid(monkeypatch):
     opener.open.return_value.__enter__ = Mock(return_value=io.StringIO(
         json.dumps({'webSocketDebuggerUrl': 'ws://127.0.0.1:9600/devtools/browser/test'})))
     opener.open.return_value.__exit__ = Mock(return_value=False)
-    monkeypatch.setattr(cdp, 'build_opener', Mock(return_value=opener))
+    monkeypatch.setattr(cdp, 'local_http_opener', Mock(return_value=opener))
     monkeypatch.setattr(cdp, 'command', Mock(side_effect=[
         {'product': 'Chrome/test', 'protocolVersion': '1.3'},
         {'processInfo': [{'type': 'browser', 'id': 999}]},
@@ -55,7 +55,7 @@ def test_browser_probe_verifies_pid_without_scanning_system_sockets(monkeypatch)
     opener.open.return_value.__enter__ = Mock(return_value=io.StringIO(
         json.dumps({'webSocketDebuggerUrl': 'ws://127.0.0.1:9600/devtools/browser/test'})))
     opener.open.return_value.__exit__ = Mock(return_value=False)
-    monkeypatch.setattr(cdp, 'build_opener', Mock(return_value=opener))
+    monkeypatch.setattr(cdp, 'local_http_opener', Mock(return_value=opener))
     commands = Mock(side_effect=[
         {'product': 'Chrome/test', 'protocolVersion': '1.3'},
         {'processInfo': [{'type': 'browser', 'id': 123}]},

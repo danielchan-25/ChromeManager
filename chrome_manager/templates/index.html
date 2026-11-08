@@ -3,9 +3,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="frontend-revision" content="{{ request.state.frontend_revision }}">
 <title>浏览器管理 · ChromeManager</title>
-<link rel="stylesheet" href="/static/app.css?v=20261029-bottom-details">
-<script src="/static/app.js?v=20261029-bottom-details" defer></script>
+<link rel="stylesheet" href="/static/app.css?v={{ request.state.frontend_revision }}">
+<script src="/static/app.js?v={{ request.state.frontend_revision }}" defer></script>
 </head>
 <body class="console-page" data-selected-profile-id="{{ selected_profile_id or '' }}">
 {% set status_labels = {'running': '运行中', 'stopped': '已停止', 'starting': '启动中', 'stopping': '停止中', 'failed': '启动失败', 'maintenance': '数据维护中'} %}
@@ -15,6 +16,7 @@
       <h1>ChromeManager 浏览器管理</h1>
       <span class="data-status" id="data-status" role="status">每 10 秒自动刷新</span>
     </header>
+    <p id="frontend-update-notice" class="message notice-message" role="status" hidden>程序已更新，请完成当前操作后<a href="">刷新页面</a>。</p>
     <section class="summary-strip" aria-label="状态概览">
       <span>实例 <b id="summary-total">{{ profiles|length }}</b></span>
       <span>运行中 <b id="summary-running">{{ profiles | selectattr('status', 'equalto', 'running') | list | length }}</b></span>
@@ -53,10 +55,9 @@
       <p id="status-warning" class="health-warning" role="status" aria-live="polite"></p>
     </section>
 
-    <footer class="page-footer"><span>ChromeManager</span><time id="desktop-clock"></time></footer>
   </section>
 
-  <aside class="details-dock" id="instance-details" aria-label="选中实例详情">
+  <aside class="instance-details" id="instance-details" aria-label="选中实例详情">
     <section class="detail-panel">
       <h2 id="detail-title">{% if selected_profile %}{{ selected_profile.display_name }}{% elif desktop_profiles %}{{ desktop_profiles[0].display_name }}{% else %}实例详情{% endif %}</h2>
       <p id="detail-empty" class="empty-state" {% if desktop_profiles %}hidden{% endif %}>创建实例后，可在此查看状态与操作。</p>
@@ -89,8 +90,9 @@
         </form>
       </div>
     </section>
-    <details class="dock-help"><summary>操作说明</summary><p>启动后，点击“打开浏览器”直接操作。</p><p>关闭查看页面不会停止实例。</p><p>编辑配置、备份或恢复前，请先停止实例。</p></details>
+    <details class="details-help"><summary>操作说明</summary><p>启动后，点击“打开浏览器”直接操作。</p><p>关闭查看页面不会停止实例。</p><p>编辑配置、备份或恢复前，请先停止实例。</p></details>
   </aside>
+  <footer class="page-footer"><span>ChromeManager</span><time id="desktop-clock"></time></footer>
 </main>
 
 <div id="new-profile" class="modal-backdrop" hidden>

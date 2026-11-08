@@ -12,7 +12,7 @@ from chrome_manager.db.database import Database
 def test_ipv6_only_browser_probe(monkeypatch):
     opener=Mock()
     opener.open.side_effect=[URLError('refused'),io.StringIO(json.dumps({'webSocketDebuggerUrl':'ws://[::1]:9610/devtools/browser/test'}))]
-    monkeypatch.setattr(cdp,'build_opener',lambda *_:opener)
+    monkeypatch.setattr(cdp,'local_http_opener',lambda:opener)
     monkeypatch.setattr(cdp,'command',Mock(return_value={'product':'Chrome/test','protocolVersion':'1.3'}))
     assert cdp.probe_browser(9610,2)['product']=='Chrome/test'
     assert '[::1]' in opener.open.call_args.args[0]

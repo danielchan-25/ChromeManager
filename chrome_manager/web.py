@@ -8,10 +8,12 @@ import json
 import subprocess
 import sys
 import time
+from hashlib import sha256
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote, urlsplit
+from threading import Lock
 
 from fastapi import FastAPI, Form, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
@@ -35,6 +37,38 @@ from uuid import uuid4
 
 PACKAGE_DIR = Path(__file__).parent
 templates = Jinja2Templates(directory=str(PACKAGE_DIR / "templates"))
+
+
+class FrontendRevision:
+    """Hash changed UI files, including deployments that keep the server running."""
+
+    def __init__(self, package_dir: Path):
+        self.package_dir = package_dir
+        self._lock = Lock()
+        self._signature = None
+        self._revision = ""
+
+    def current(self) -> str:
+        with self._lock:
+            paths = sorted([
+                *(self.package_dir / 'templates').glob('*.html'),
+                *(self.package_dir / 'static').glob('*.js'),
+                *(self.package_dir / 'static').glob('*.css'),
+            ])
+            signature = []
+            for path in paths:
+                stat = path.stat()
+                signature.append((path.name, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size, stat.st_ino))
+            if signature != self._signature:
+                digest = sha256()
+                for path in paths:
+                    digest.update(str(path.relative_to(self.package_dir)).encode('utf-8'))
+                    digest.update(b'\0')
+                    digest.update(path.read_bytes())
+                    digest.update(b'\0')
+                self._revision = digest.hexdigest()[:16]
+                self._signature = signature
+            return self._revision
 
 
 def version_info() -> dict[str, object]:
@@ -136,9 +170,11 @@ def runtime_details(database: Database) -> dict[int, dict[str, object]]:
 
 def create_app(web_port: int = 8765) -> FastAPI:
     deployment_version = version_info()
+    frontend = FrontendRevision(PACKAGE_DIR)
     settings = load_settings()
     ensure_data_directories(settings)
-    configure_logging(settings.data_root / 'logs', settings.log_max_size_mb, settings.log_backup_count)
+    configure_logging(settings.data_root / 'logs', settings.log_max_size_mb, settings.log_backup_count,
+                      diagnostic_level=settings.diagnostic_level)
     event('manager.initialize', level=logging.INFO, version=deployment_version,
           data_root=str(settings.data_root), web_port=web_port, bind_address=settings.bind_address,
           startup_timeout=settings.startup_timeout, shutdown_timeout=settings.shutdown_timeout)
@@ -181,6 +217,7 @@ def create_app(web_port: int = 8765) -> FastAPI:
     @app.middleware('http')
     async def log_request_errors(request: Request, call_next):
         request_id = uuid4().hex
+        request.state.frontend_revision = frontend.current()
         # Do not persist form bodies, query strings, cookies, or authorization headers.
         with operation('http.request', level=logging.DEBUG, request_id=request_id,
                        method=request.method, path=request.url.path,
@@ -202,6 +239,8 @@ def create_app(web_port: int = 8765) -> FastAPI:
                                          'request_id': request_id}, status_code=500)
             result['status_code'] = response.status_code
             response.headers['X-Request-ID'] = request_id
+            if response.headers.get('content-type', '').startswith('text/html'):
+                response.headers['Cache-Control'] = 'no-store'
             return response
 
     app.mount("/static", StaticFiles(directory=str(PACKAGE_DIR / "static")), name="static")
@@ -237,12 +276,13 @@ def create_app(web_port: int = 8765) -> FastAPI:
         return None
 
     @app.get("/api/status")
-    def current_status() -> JSONResponse:
+    def current_status(request: Request) -> JSONResponse:
         snapshot = instance_status.snapshot()
         return JSONResponse({**snapshot, "instances": {
             str(profile.id): {"status": profile.status} for profile in profiles.list()
         }, "cdp": cdp_monitor.states(), "runtime": runtime_details(database),
-            "cdp_warning": cdp_monitor.error() or lan_warning()}, headers={"Cache-Control": "no-store"})
+            "cdp_warning": cdp_monitor.error() or lan_warning(),
+            "frontend_revision": request.state.frontend_revision}, headers={"Cache-Control": "no-store"})
 
     @app.get('/api/cdp/{port}/health')
     def cdp_health(port: int) -> JSONResponse:

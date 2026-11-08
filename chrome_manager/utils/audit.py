@@ -17,8 +17,11 @@ def context() -> dict:
 
 
 def event(name: str, *, level: int = logging.DEBUG, exc_info: bool = False, **fields) -> None:
+    logger = logging.getLogger('chrome_manager.audit')
+    if not logger.isEnabledFor(level):
+        return
     details = {**context(), **fields}
-    logging.getLogger('chrome_manager.audit').log(
+    logger.log(
         level, name, extra={'audit_fields': details}, exc_info=exc_info,
     )
 

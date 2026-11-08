@@ -26,11 +26,13 @@ class Settings:
     shutdown_timeout: int = 10
     log_max_size_mb: int = 10
     log_backup_count: int = 10
+    diagnostic_level: str = 'INFO'
     headless: bool = False
     runtime: str = 'direct'
     relay_enabled: bool = False
     relay_bind: str = '0.0.0.0'
     sandbox: bool = True
+    rendering: str = 'auto'
     desktop_enabled: bool = False
     desktop_port: int = 5900
     @property
@@ -74,10 +76,10 @@ def load_settings(data_root: Path | None = None) -> Settings:
             raise ConfigurationError(f'配置段 {section} 必须是 TOML 表')
     fields = {
         'data': {'root': str},
-        'browser': {'chrome_path': str, 'headless': bool, 'sandbox': bool},
+        'browser': {'chrome_path': str, 'headless': bool, 'sandbox': bool, 'rendering': str},
         'cdp': {'bind_address': str, 'auto_port_start': int, 'auto_port_end': int, 'startup_timeout': int},
         'process': {'runtime': str, 'shutdown_timeout': int},
-        'logging': {'max_size_mb': int, 'backup_count': int},
+        'logging': {'max_size_mb': int, 'backup_count': int, 'diagnostic_level': str},
         'relay': {'enabled': bool, 'bind_address': str},
         'desktop': {'enabled': bool, 'port': int},
     }
@@ -95,6 +97,10 @@ def load_settings(data_root: Path | None = None) -> Settings:
         raise ConfigurationError('自动 CDP 端口范围必须在 9500–65535 内且起始值不大于结束值')
     if raw.get('process', {}).get('runtime', 'direct') not in {'direct', 'systemd'}:
         raise ConfigurationError('process.runtime 必须为 direct 或 systemd')
+    if raw.get('logging', {}).get('diagnostic_level', 'INFO').strip().upper() not in {'INFO', 'DEBUG'}:
+        raise ConfigurationError('logging.diagnostic_level 必须为 INFO 或 DEBUG')
+    if raw.get('browser', {}).get('rendering', 'auto').strip().lower() not in {'auto', 'software'}:
+        raise ConfigurationError('browser.rendering 必须为 auto 或 software')
     if not 1 <= raw.get('desktop', {}).get('port', 5900) <= 65535:
         raise ConfigurationError('desktop.port 必须在 1–65535 内')
     for section in ('cdp', 'relay'):
@@ -128,11 +134,13 @@ def load_settings(data_root: Path | None = None) -> Settings:
         shutdown_timeout=int(process.get("shutdown_timeout", 10)),
         log_max_size_mb=int(logging.get("max_size_mb", 10)),
         log_backup_count=int(logging.get("backup_count", 10)),
+        diagnostic_level=logging.get('diagnostic_level', 'INFO').strip().upper(),
         headless=bool(browser.get('headless', False)),
         runtime=str(process.get('runtime', 'direct')),
         relay_enabled=bool(relay.get('enabled', False)),
         relay_bind=str(relay.get('bind_address', '0.0.0.0')),
         sandbox=bool(browser.get('sandbox', True)),
+        rendering=browser.get('rendering', 'auto').strip().lower(),
         desktop_enabled=raw.get('desktop', {}).get('enabled', False),
         desktop_port=raw.get('desktop', {}).get('port', 5900),
     )
@@ -157,14 +165,14 @@ def write_default_settings(settings: Settings) -> Path:
     if path.exists():
         return path
     path.write_text(
-        "[browser]\nchrome_path = \"\"\nheadless = false\nsandbox = true\n\n"
+        "[browser]\nchrome_path = \"\"\nheadless = false\nsandbox = true\nrendering = \"auto\"\n\n"
         "[cdp]\n"
         "# 管理控制台的监听地址；0.0.0.0 允许局域网访问，127.0.0.1 仅本机\n"
         "bind_address = \"0.0.0.0\"\nauto_port_start = 9500\nauto_port_end = 9999\nstartup_timeout = 15\n\n"
         "[process]\nshutdown_timeout = 10\nruntime = \"direct\"\n\n"
         "[relay]\nenabled = false\nbind_address = \"0.0.0.0\"\n\n"
         "[desktop]\nenabled = false\nport = 5900\n\n"
-        "[logging]\nmax_size_mb = 10\nbackup_count = 10\n",
+        "[logging]\nmax_size_mb = 10\nbackup_count = 10\ndiagnostic_level = \"INFO\"\n",
 
         encoding="utf-8",
     )
