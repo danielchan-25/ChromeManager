@@ -11,6 +11,7 @@ command -v python3 >/dev/null
 command -v systemctl >/dev/null
 command -v xauth >/dev/null
 command -v Xvfb >/dev/null
+command -v xrandr >/dev/null
 command -v openbox >/dev/null
 command -v x11vnc >/dev/null
 command -v xclip >/dev/null

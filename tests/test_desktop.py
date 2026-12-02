@@ -1,14 +1,16 @@
 """Remote desktop behavior without connecting to a managed browser or display."""
 
 from contextlib import contextmanager
+import asyncio
 from dataclasses import replace
 import logging
 import socket
 import subprocess
+import sys
 from threading import Event, Thread
 import time
 from urllib.parse import parse_qs, urlsplit
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 from fastapi import FastAPI
 from fastapi.templating import Jinja2Templates
@@ -366,6 +368,7 @@ def test_desktop_service_uses_configured_port_and_loopback_binding(tmp_path, mon
     command, arguments = execute.call_args.args
     assert command == 'x11vnc'
     assert '-localhost' in arguments
+    assert arguments[arguments.index('-xrandr') + 1] == 'resize'
     assert arguments[arguments.index('-rfbport') + 1] == '5917'
     assert arguments[arguments.index('-display') + 1] == ':42'
     assert arguments[arguments.index('-auth') + 1] == str(authority)
@@ -459,11 +462,12 @@ def test_clipboard_failure_is_retryable_and_logs_no_private_text(desktop_env, mo
         desktop.LOGGER.removeHandler(caplog.handler)
 
 
+@pytest.mark.parametrize('method', ['get', 'post', 'resize'])
 @pytest.mark.parametrize('state, expected_status', [
     ('disabled', 503), ('headless', 503), ('missing-assets', 503),
     ('missing-profile', 404), ('stopped', 409), ('starting', 409), ('stopping', 409),
 ])
-def test_clipboard_unavailable_state_never_runs_xclip(desktop_env, monkeypatch, state, expected_status):
+def test_clipboard_unavailable_state_never_runs_xclip(desktop_env, monkeypatch, state, expected_status, method):
     client_factory, profiles, assets = desktop_env
     overrides = {}
     name = 'browser'
@@ -479,11 +483,117 @@ def test_clipboard_unavailable_state_never_runs_xclip(desktop_env, monkeypatch, 
         with profiles.database.transaction() as connection:
             connection.execute('UPDATE profiles SET status=?', (state,))
     execute = Mock(side_effect=AssertionError('Unavailable desktop tried to change clipboard'))
+    read = AsyncMock(side_effect=AssertionError('Unavailable desktop tried to read clipboard'))
     monkeypatch.setattr(desktop.subprocess, 'run', execute)
+    monkeypatch.setattr(desktop, '_read_clipboard_text', read)
+    resize = Mock(side_effect=AssertionError('Unavailable desktop tried to resize'))
+    monkeypatch.setattr(desktop.DesktopResizer, 'resize', resize)
     with client_factory(**overrides) as client:
-        response = client.post(f'/profiles/{name}/desktop/clipboard', data={'text': 'example'})
+        if method == 'resize':
+            response = client.post(f'/profiles/{name}/desktop/resize', data={'width': 1024, 'height': 768})
+        else:
+            response = getattr(client, method)(f'/profiles/{name}/desktop/clipboard',
+                **({'data': {'text': 'example'}} if method == 'post' else {}))
     assert response.status_code == expected_status
     execute.assert_not_called()
+    read.assert_not_called()
+    resize.assert_not_called()
+
+
+def test_resize_route_uses_validated_dimensions_and_no_cache(desktop_env, monkeypatch):
+    client_factory, _, _ = desktop_env
+    resize = Mock(return_value={'width': 1200, 'height': 800, 'max_width': 1600, 'max_height': 900})
+    monkeypatch.setattr(desktop.DesktopResizer, 'resize', resize)
+    with client_factory() as client:
+        response = client.post('/profiles/browser/desktop/resize', data={'width': 1200, 'height': 800})
+    assert response.status_code == 200 and response.json()['width'] == 1200
+    assert response.headers['cache-control'] == 'no-store'
+    resize.assert_called_once_with(1200, 800)
+
+
+@pytest.mark.parametrize('dimensions', [{'width': 0, 'height': 800}, {'width': 9000, 'height': 800},
+    {'width': 1024, 'height': 0}, {'width': 'bad', 'height': 768}])
+def test_invalid_resize_never_touches_display(desktop_env, monkeypatch, dimensions):
+    client_factory, _, _ = desktop_env
+    resize = Mock()
+    monkeypatch.setattr(desktop.DesktopResizer, 'resize', resize)
+    with client_factory() as client:
+        assert client.post('/profiles/browser/desktop/resize', data=dimensions).status_code == 422
+    resize.assert_not_called()
+
+
+@pytest.mark.parametrize('headers', [{'Origin': 'http://evil.invalid'}, {'Origin': 'null'},
+    {'Referer': 'http://evil.invalid/'}, {'Sec-Fetch-Site': 'cross-site'}])
+def test_cross_site_resize_cannot_change_shared_desktop(tmp_path, monkeypatch, headers):
+    monkeypatch.setenv('CHROME_MANAGER_DATA_ROOT', str(tmp_path))
+    resize = Mock(side_effect=AssertionError('Cross-site desktop resize'))
+    monkeypatch.setattr(desktop.DesktopResizer, 'resize', resize)
+    with TestClient(create_app()) as client:
+        response = client.post('/profiles/browser/desktop/resize',
+            data={'width': 1200, 'height': 800}, headers=headers)
+    assert response.status_code == 403
+    resize.assert_not_called()
+
+
+def test_read_clipboard_preserves_unicode_and_is_not_cached_or_logged(desktop_env, monkeypatch, caplog):
+    client_factory, _, _ = desktop_env
+    private_text = '剪贴板私密测试😀\nsecond line\n第三行'
+    read = AsyncMock(return_value=private_text)
+    monkeypatch.setattr(desktop, '_read_clipboard_text', read)
+    with client_factory() as client:
+        response = client.get('/profiles/browser/desktop/clipboard')
+    assert response.status_code == 200
+    assert response.json() == {'text': private_text}
+    assert response.headers['cache-control'] == 'no-store'
+    read.assert_awaited_once_with()
+    assert private_text not in caplog.text
+
+
+@pytest.mark.parametrize('script, expected_status, expected_text', [
+    ('import sys;sys.stdout.buffer.write("中文😀\\nsecond line".encode())', 200, '中文😀\nsecond line'),
+    ('pass', 200, ''),
+    ('import sys;sys.stdout.write("a"*65536)', 200, 'a' * 65536),
+    ('import sys;sys.stdout.buffer.write("😀".encode()*65536)', 200, '😀' * 65536),
+    ('import sys;sys.stdout.write("a"*65537)', 413, None),
+    ('import sys;sys.stdout.write("a"*300000)', 413, None),
+    ('import sys;sys.stdout.buffer.write(b"\\xff")', 503, None),
+    ('import sys;sys.exit(1)', 409, None),
+    ('import time;time.sleep(10)', 503, None),
+], ids=['unicode-lines', 'empty', 'character-limit', 'utf8-byte-limit', 'too-many-characters',
+        'too-many-bytes', 'invalid-utf8', 'no-text-selection', 'timeout'])
+def test_clipboard_reader_bounds_output_and_cleans_up_process(monkeypatch, script, expected_status, expected_text):
+    create = desktop.asyncio.create_subprocess_exec
+    children = []
+
+    async def spawn(*arguments, **kwargs):
+        assert arguments == ('xclip', '-selection', 'clipboard', '-out', '-target', 'UTF8_STRING')
+        child = await create(sys.executable, '-c', script, **kwargs)
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(desktop.asyncio, 'create_subprocess_exec', spawn)
+    monkeypatch.setattr(desktop, 'CLIPBOARD_TIMEOUT', .5)
+    if expected_status == 200:
+        assert asyncio.run(desktop._read_clipboard_text()) == expected_text
+    else:
+        with pytest.raises(desktop.HTTPException) as error:
+            asyncio.run(desktop._read_clipboard_text())
+        assert error.value.status_code == expected_status
+    assert children and all(child.returncode is not None for child in children)
+
+
+def test_clipboard_reader_missing_program_logs_no_private_exception(monkeypatch, caplog):
+    private_text = 'private-clipboard-canary'
+    monkeypatch.setattr(desktop.asyncio, 'create_subprocess_exec', AsyncMock(side_effect=FileNotFoundError(private_text)))
+    desktop.LOGGER.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.WARNING, logger=desktop.LOGGER.name), pytest.raises(desktop.HTTPException) as error:
+            asyncio.run(desktop._read_clipboard_text())
+        assert error.value.status_code == 503
+        assert private_text not in caplog.text
+        assert private_text not in error.value.detail
+    finally:
+        desktop.LOGGER.removeHandler(caplog.handler)
 
 
 @pytest.mark.parametrize('form, expected_status', [

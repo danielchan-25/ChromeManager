@@ -5,6 +5,7 @@ import sys
 import pytest
 
 from chrome_manager.core.linux_runtime import matches_profile, SystemdProcess
+from chrome_manager.core import linux_runtime
 
 
 def test_identity_requires_chrome_root_path_port_and_creation_time(tmp_path):
@@ -66,3 +67,24 @@ def test_web_and_browsers_have_separate_service_units():
     assert 'PartOf=chromemanager-web' not in browser
     assert 'KillMode=control-group' in browser
     assert 'ExitType=cgroup' in browser
+
+
+def test_focus_maximizes_only_the_verified_process_window(monkeypatch):
+    monkeypatch.setenv('DISPLAY', ':123')
+    monkeypatch.setattr(linux_runtime.shutil, 'which', lambda name: '/usr/bin/wmctrl')
+    run = Mock(side_effect=[Mock(stdout='0x001 0 111 host first\n0x002 0 222 host selected\n'), None, None])
+    monkeypatch.setattr(linux_runtime.subprocess, 'run', run)
+    linux_runtime.focus_window(222)
+    assert [call.args[0] for call in run.call_args_list] == [
+        ['wmctrl', '-lp'], ['wmctrl', '-ia', '0x002'],
+        ['wmctrl', '-ir', '0x002', '-b', 'add,maximized_vert,maximized_horz']]
+
+
+def test_focus_refuses_to_resize_another_process_window(monkeypatch):
+    monkeypatch.setenv('DISPLAY', ':123')
+    monkeypatch.setattr(linux_runtime.shutil, 'which', lambda name: '/usr/bin/wmctrl')
+    run = Mock(return_value=Mock(stdout='0x001 0 111 host other\n'))
+    monkeypatch.setattr(linux_runtime.subprocess, 'run', run)
+    with pytest.raises(OSError, match='没有找到'):
+        linux_runtime.focus_window(222)
+    assert run.call_count == 1

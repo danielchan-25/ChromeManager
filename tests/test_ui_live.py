@@ -135,7 +135,7 @@ def test_poll_updates_table_detail_and_summary_together(console):
     expect(page.locator('#summary-stopped')).to_have_text('1')
     expect(page.locator('#detail-pid')).to_have_text('12345')
     expect(page.locator('#focus-form')).to_be_visible()
-    expect(page.locator('#focus-form')).to_have_attribute('target', '_blank')
+    assert page.locator('#focus-form').get_attribute('target') is None
     expect(page.locator('#detail-cdp-reason')).to_have_text('测试连接失败')
     assert errors == []
 

@@ -20,7 +20,7 @@ Ubuntu 上的独立 Chrome Profile 与 CDP 管理器，采用 MIT 许可证。�
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y python3 python3-venv curl ca-certificates xvfb xauth openbox wmctrl x11vnc novnc xclip dbus-user-session dbus-x11 fonts-noto-cjk gnome-keyring libsecret-1-0
+sudo apt-get install -y python3 python3-venv curl ca-certificates xvfb xauth x11-xserver-utils openbox wmctrl x11vnc novnc xclip dbus-user-session dbus-x11 fonts-noto-cjk gnome-keyring libsecret-1-0
 curl -fsSL https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -o /tmp/google-chrome.deb
 sudo apt-get install -y /tmp/google-chrome.deb
 ```
@@ -79,7 +79,11 @@ bash scripts/cm.sh profile-autostart profile-9610 --enable
 
 默认由普通用户的 Xvfb 提供固定 `DISPLAY=:99`，Openbox 提供窗口管理；X11 只用本机 socket，并使用用户私有 Xauthority。浏览器运行不依赖远程桌面客户端保持连接。现有桌面用户也可自行将环境文件的 DISPLAY/XAUTHORITY 改为实际 X11 会话。
 
-管理页面选中运行中的实例，点击“打开浏览器”，会在新标签页显示当前浏览器桌面，可直接点击、输入、扫码和操作浏览器弹窗；关闭查看页不停止实例。连接中、断开及失败均有提示，可点击“重新连接”。中文或长文本可用“粘贴文字 / 中文”。多个实例共用显示桌面，打开时会激活选定实例，应避免同时操作不同实例。
+管理页面选中运行中的实例，点击“打开浏览器”，会先最大化并激活选定实例的窗口，再在当前标签页显示浏览器桌面，可直接点击、输入、扫码和操作浏览器弹窗；返回管理页面或关闭查看页不停止实例。连接中、断开及失败均有提示，可点击“重新连接”。中文或长文本可用“粘贴文字 / 中文”。多个实例共用显示桌面，应避免同时操作不同实例。
+
+远程桌面的分辨率随当前操作页面的可用区域自适应，调整窗口、进入全屏或展开剪贴板面板后会重新适配。后台页面不会反复修改共享桌面尺寸；切换到另一个查看页操作时，以该页面尺寸为准。默认Xvfb的初始分辨率及上限为1600×900，在这个上限内按当前页面比例调整，较大或较小的窗口会配合等比缩放，完整显示画面。切换分辨率不重启浏览器。使用自定义物理显示等不支持的环境时，会提示并保留等比显示。
+
+从实例复制文字到本机：在远程浏览器中复制文字后，点击顶部“复制到本机”，再到本机粘贴。远程画面中的 `Ctrl+C` / macOS `⌘C` 也会尝试自动同步文字；浏览器限制自动写入时，会显示已选中的文字，可直接按 `⌘C` / `Ctrl+C` 手动复制。支持中文、emoji 和多行文本，单次最多 65536 字；当前桥接传递文字，不传递图片或文件。剪贴板内容只按需读取，不写入日志或数据库。
 
 正式安装默认启用 `[desktop] enabled=true, port=5900`；已有安装需补充配置并启用 `chromemanager-desktop` 用户服务。此服务运行 x11vnc，**仅监听本机回环地址**，浏览器通过管理页面同源 WebSocket 转发，沿用当前 LAN 无密码控制台的访问方式，无需对外开放 VNC 端口或安装客户端。noVNC 静态资源由系统包本地提供，无外部 CDN。禁用桌面或启用 headless 时，查看页会显示原因。
 

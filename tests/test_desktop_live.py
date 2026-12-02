@@ -1,6 +1,8 @@
 """Opt-in isolated X11/noVNC tests, including real pointer and Unicode input."""
 
 import json
+import ctypes
+from ctypes.util import find_library
 import os
 from pathlib import Path
 import secrets
@@ -51,7 +53,7 @@ def _wait_until(predicate, description, timeout=20):
 @pytest.fixture
 def desktop_runtime(tmp_path, monkeypatch):
     """Own every display, socket, browser and data directory used by the test."""
-    for executable in ('Xvfb', 'xauth', 'openbox', 'x11vnc', 'wmctrl', 'xclip'):
+    for executable in ('Xvfb', 'xauth', 'openbox', 'x11vnc', 'wmctrl', 'xclip', 'xrandr'):
         if not shutil.which(executable):
             pytest.skip(f'Real desktop test requires {executable}')
     chrome_path = next((shutil.which(name) for name in
@@ -221,7 +223,33 @@ def _click_remote_colour(viewer, rgb):
     )
 
 
-def test_remote_browser_pixels_input_unicode_and_reconnection(desktop_runtime):
+def _remote_modifier_mask():
+    """Read this fixture's X server without injecting or changing input."""
+    x11 = ctypes.CDLL(find_library('X11'))
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+    x11.XDefaultRootWindow.restype = ctypes.c_ulong
+    x11.XQueryPointer.argtypes = [ctypes.c_void_p, ctypes.c_ulong,
+        ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+        *[ctypes.POINTER(ctypes.c_int)] * 4, ctypes.POINTER(ctypes.c_uint)]
+    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    display = x11.XOpenDisplay(None)
+    assert display
+    try:
+        root, child = ctypes.c_ulong(), ctypes.c_ulong()
+        coordinates = [ctypes.c_int() for _ in range(4)]
+        mask = ctypes.c_uint()
+        assert x11.XQueryPointer(display, x11.XDefaultRootWindow(display),
+            ctypes.byref(root), ctypes.byref(child),
+            *[ctypes.byref(value) for value in coordinates], ctypes.byref(mask))
+        # Preserve CapsLock/NumLock; only non-locking modifiers matter here.
+        return mask.value & (1 | 4 | 8 | 32 | 64 | 128)
+    finally:
+        x11.XCloseDisplay(display)
+
+
+@pytest.mark.parametrize('client_platform', ['Linux x86_64', 'MacIntel'], ids=['linux-client', 'macos-client'])
+def test_remote_browser_pixels_input_unicode_and_reconnection(desktop_runtime, client_platform):
     from playwright.sync_api import expect, sync_playwright
 
     runtime = desktop_runtime
@@ -246,7 +274,12 @@ def test_remote_browser_pixels_input_unicode_and_reconnection(desktop_runtime):
             left:80px;width:420px;height:65px;border:0;font-size:25px}
             input{top:80px;background:#ffd500} button{top:190px;background:#3fd250}</style>
             <input id="remote-input" aria-label="Remote test input" autocomplete="off">
-            <button id="remote-button" onclick="this.dataset.clicked='yes'">Click via VNC</button>
+            <button id="remote-button" onclick="this.dataset.clicked='yes';this.dataset.clicks=1+Number(this.dataset.clicks||0)">Click via VNC</button>
+            <textarea id="remote-multiline" style="position:absolute;left:80px;top:300px;width:420px;
+                height:110px;background:#cf68b2;border:0;font-size:25px"></textarea>
+            <script>document.addEventListener('mouseup', event => {
+                if (event.target.id) event.target.dataset.mouseups = 1 + Number(event.target.dataset.mouseups || 0);
+            });</script>
         '''
     target_id = command(browser_socket, runtime['cdp_port'], 'Target.createTarget', timeout=5,
                         params={'url': 'data:text/html;charset=utf-8,' + quote(html)})['targetId']
@@ -262,6 +295,30 @@ def test_remote_browser_pixels_input_unicode_and_reconnection(desktop_runtime):
         _wait_until(lambda: evaluate(expression) == value,
                     f'synthetic page input value {value!r}', timeout=10)
 
+    def click_remote(viewer, rgb):
+        wait_display_fit(viewer)
+        name = {(63, 210, 80): 'remote-button', (255, 213, 0): 'remote-input',
+                (207, 104, 178): 'remote-multiline'}[tuple(rgb)]
+        expression = f'Number(document.getElementById({json.dumps(name)}).dataset.mouseups || 0)'
+        before = evaluate(expression)
+        _click_remote_colour(viewer, rgb)
+        _wait_until(lambda: evaluate(expression) > before, 'remote mouse release delivered before next input')
+
+    def wait_display_fit(viewer):
+        def fitted():
+            geometry = viewer.locator('#desktop-screen').evaluate('''(screen) => {
+                const canvas = screen.querySelector('canvas');
+                if (!canvas) return null;
+                const image = canvas.getBoundingClientRect();
+                return {width: screen.clientWidth, height: screen.clientHeight,
+                    drawnWidth: image.width, drawnHeight: image.height,
+                    native: [canvas.width, canvas.height]};
+            }''')
+            return (geometry and abs(geometry['width'] - geometry['drawnWidth']) < 2
+                and abs(geometry['height'] - geometry['drawnHeight']) < 2
+                and geometry['native'] == evaluate('[window.screen.width, window.screen.height]'))
+        _wait_until(fitted, 'native desktop resolution fits the viewer width and height')
+
     _wait_until(lambda: evaluate('document.readyState') == 'complete', 'synthetic page readiness')
     command(target_socket, runtime['cdp_port'], 'Page.bringToFront', timeout=3)
     with sync_playwright() as pw:
@@ -269,30 +326,80 @@ def test_remote_browser_pixels_input_unicode_and_reconnection(desktop_runtime):
         controller = pw.chromium.launch(
             executable_path=runtime['chrome_path'],
             chromium_sandbox=os.environ.get('CM_TEST_NO_SANDBOX') != '1',
-            args=['--no-proxy-server'],
+            args=['--no-proxy-server', '--ozone-platform=headless',
+                  '--host-resolver-rules=MAP clipboard.test 127.0.0.1'],
             timeout=20000,
         )
         try:
-            console = controller.new_page(viewport={'width': 1500, 'height': 1100})
+            controller_context = controller.new_context(viewport={'width': 1500, 'height': 1100})
+            console = controller_context.new_page()
+            console.context.add_init_script(
+                'Object.defineProperty(navigator, "platform", {configurable: true, get: () => '
+                + json.dumps(client_platform) + '});')
             console.set_default_timeout(15000)
             console.on('pageerror', lambda error: errors.append(str(error)))
-            console.goto(runtime['base_url'])
+            # An ordinary LAN HTTP origin has no secure Clipboard API, just
+            # like the deployed viewer. Native local copy/paste must still work.
+            viewer_base = runtime['base_url'].replace('127.0.0.1', 'clipboard.test')
+            console.goto(viewer_base)
             form = console.locator('#focus-form')
             expect(form).to_be_visible()
-            expect(form).to_have_attribute('target', '_blank')
+            assert form.get_attribute('target') is None
             assert 'view=true' in form.get_attribute('action')
-            with console.expect_popup() as popup:
-                console.locator('#focus-button').click()
-            viewer = popup.value
-            viewer.on('pageerror', lambda error: errors.append(str(error)))
+            console.locator('#focus-button').click()
+            viewer = console
             expect(viewer).to_have_url(
-                f'{runtime["base_url"]}/profiles/{runtime["profile"].name}/browser')
+                f'{viewer_base}/profiles/{runtime["profile"].name}/browser')
             expect(viewer.locator('#desktop-status')).to_contain_text('已连接', timeout=20000)
+            assert len(controller_context.pages) == 1
+            for width, height in [(1280, 900), (1511, 971), (1024, 768), (390, 844)]:
+                viewer.set_viewport_size({'width': width, 'height': height})
+                viewer.bring_to_front()
+                wait_display_fit(viewer)
+            viewer.set_viewport_size({'width': 1500, 'height': 1100})
+            wait_display_fit(viewer)
+            modes = subprocess.run(['xrandr', '--query'], capture_output=True, text=True, check=True).stdout
+            assert sum(line.strip().startswith('CM_AUTO_') for line in modes.splitlines()) <= 2
+            viewer.locator('#desktop-fullscreen').click()
+            _wait_until(lambda: viewer.evaluate('document.fullscreenElement?.id') == 'desktop-screen', 'real fullscreen entry')
+            wait_display_fit(viewer)
+            viewer.evaluate('document.exitFullscreen()')
+            wait_display_fit(viewer)
+            step('Same tab navigation; real Xvfb/noVNC resizing fills both axes across 4 viewport sizes')
+            _wait_until(lambda: command(browser_socket, runtime['cdp_port'], 'Browser.getWindowForTarget',
+                timeout=3, params={'targetId': target_id})['bounds']['windowState'] == 'maximized',
+                'selected Chrome window maximized to the virtual desktop')
+            step('Open browser maximized the selected Chrome window')
             step('Viewer connected; test actual rendered pointer and keyboard input')
-            _click_remote_colour(viewer, [63, 210, 80])
+            click_remote(viewer, [63, 210, 80])
             _wait_until(lambda: evaluate('document.querySelector("#remote-button").dataset.clicked') == 'yes',
                         'remote pointer click on synthetic button')
-            _click_remote_colour(viewer, [255, 213, 0])
+            click_remote(viewer, [255, 213, 0])
+            viewer.keyboard.type('remote-input')
+            expect_input('remote-input')
+            # A key can be released over the viewer's own toolbar instead of
+            # the canvas. On macOS noVNC maps Command to remote Alt, so losing
+            # this release makes Openbox intercept subsequent normal clicks.
+            for modifier in ('ControlLeft', 'AltLeft', 'MetaLeft'):
+                viewer.locator('#desktop-screen canvas').focus()
+                viewer.keyboard.down(modifier)
+                viewer.locator('#desktop-paste-toggle').click()
+                expect(viewer.locator('#desktop-paste-text')).to_be_focused()
+                viewer.keyboard.up(modifier)
+                _wait_until(lambda: _remote_modifier_mask() == 0,
+                            f'{modifier} released on the isolated X server', timeout=3)
+                viewer.locator('#desktop-paste-toggle').click()
+                clicks = evaluate('Number(document.querySelector("#remote-button").dataset.clicks)')
+                click_remote(viewer, [63, 210, 80])
+                _wait_until(lambda: evaluate('Number(document.querySelector("#remote-button").dataset.clicks)') == clicks + 1,
+                            f'normal click after {modifier} release outside canvas', timeout=5)
+            step('Toolbar focus changes released Ctrl, Alt and Command/Super; normal clicks still work')
+            click_remote(viewer, [255, 213, 0])
+            viewer.keyboard.press('Control+KeyA')
+            _wait_until(lambda: evaluate('''(() => {
+                const input = document.querySelector('#remote-input');
+                return input.selectionStart === 0 && input.selectionEnd === input.value.length;
+            })()'''), 'remote select-all before typing')
             viewer.keyboard.type('remote-input')
             expect_input('remote-input')
             # A browser policy denying fullscreen must not mark a healthy
@@ -305,17 +412,17 @@ def test_remote_browser_pixels_input_unicode_and_reconnection(desktop_runtime):
             expect(viewer.locator('#desktop-paste-send')).to_be_enabled()
             expect(viewer.locator('#desktop-error')).to_contain_text('全屏')
             step('Fullscreen denial preserved the live connection and paste controls')
-            step('Pointer click and ASCII keyboard input passed; close viewer')
-            viewer.close()
+            step('Pointer click and ASCII keyboard input passed; return to management in the same tab')
+            viewer.locator('.desktop-toolbar a').click()
+            expect(console.locator('#focus-button')).to_be_visible()
             assert psutil.pid_exists(runtime['pid'])
             assert probe_browser(runtime['cdp_port'], 5, runtime['pid'])['product']
             expect_input('remote-input')
-            with console.expect_popup() as popup:
-                console.locator('#focus-button').click()
-            reconnected = popup.value
-            reconnected.on('pageerror', lambda error: errors.append(str(error)))
+            console.locator('#focus-button').click()
+            reconnected = console
+            assert len(controller_context.pages) == 1
             expect(reconnected.locator('#desktop-status')).to_contain_text('已连接', timeout=20000)
-            _click_remote_colour(reconnected, [255, 213, 0])
+            click_remote(reconnected, [255, 213, 0])
             reconnected.keyboard.press('End')
             reconnected.keyboard.type('-reconnected')
             expect_input('remote-input-reconnected')
@@ -328,6 +435,86 @@ def test_remote_browser_pixels_input_unicode_and_reconnection(desktop_runtime):
             reconnected.locator('#desktop-paste-send').click()
             expect_input('remote-input-reconnected' + pasted)
             step('Unicode and emoji paste passed')
+            assert reconnected.evaluate('window.isSecureContext') is False
+            multiline = '第一行：中文😀\nSecond line\n第三行'
+            evaluate('document.querySelector("#remote-multiline").value = ' + json.dumps(multiline))
+            click_remote(reconnected, [207, 104, 178])
+            # Prepare a selected fixture; the copy itself still goes through
+            # real viewer keys, X11 and the remote browser's native clipboard.
+            evaluate('document.querySelector("#remote-multiline").focus(); document.querySelector("#remote-multiline").select()')
+            modifier = 'MetaLeft' if client_platform == 'MacIntel' else 'ControlLeft'
+            reconnected.keyboard.down(modifier)
+            reconnected.keyboard.press('KeyC')
+            expect(reconnected.locator('#desktop-copy-text')).to_have_value(multiline, timeout=10000)
+            expect(reconnected.locator('#desktop-copy-status')).to_contain_text('已复制到本机', timeout=10000)
+            if client_platform != 'MacIntel':
+                _wait_until(lambda: _remote_modifier_mask() == 4, 'local automatic copy preserves a physically held Ctrl')
+            reconnected.keyboard.up(modifier)
+            local = reconnected.locator('#desktop-paste-text')
+            local.fill('')
+            local.focus()
+            reconnected.keyboard.press('Control+KeyV')
+            expect(local).to_have_value(multiline)
+            step('Real remote copy → native local paste preserved Chinese, emoji and line breaks over HTTP')
+
+            # Toolbar copy must fetch the latest X11 clipboard even if the
+            # local clipboard has since been replaced by unrelated text.
+            local.fill('local clipboard canary')
+            local.press('Control+KeyA')
+            local.press('Control+KeyC')
+            reconnected.locator('#desktop-copy-toggle').click()
+            expect(reconnected.locator('#desktop-copy-status')).to_contain_text('已复制到本机')
+            local.fill('')
+            local.focus()
+            reconnected.keyboard.press('Control+KeyV')
+            expect(local).to_have_value(multiline)
+            step('Explicit toolbar copy refreshed the real local clipboard')
+
+            # If both browser APIs reject scripted writes, native manual copy
+            # from selected text remains available without dropping the RFB link.
+            reconnected.evaluate('''() => {
+                Object.defineProperty(navigator, 'clipboard', {configurable: true, value: {
+                    writeText: () => Promise.reject(new DOMException('Denied', 'NotAllowedError'))
+                }});
+                document.execCommand = () => false;
+            }''')
+            reconnected.locator('#desktop-copy-send').click()
+            expect(reconnected.locator('#desktop-copy-status')).to_contain_text('文字已选中')
+            selected = reconnected.locator('#desktop-copy-text')
+            expect(selected).to_be_focused()
+            assert selected.evaluate('(node) => node.selectionStart === 0 && node.selectionEnd === node.value.length')
+            reconnected.keyboard.press('Control+KeyC')
+            local.fill('')
+            local.focus()
+            reconnected.keyboard.press('Control+KeyV')
+            expect(local).to_have_value(multiline)
+            expect(reconnected.locator('#desktop-paste-send')).to_be_enabled()
+            step('Permission-denied fallback selected text for working native manual copy')
+
+            # The secure-origin path should also use the real browser API.
+            console.context.grant_permissions(['clipboard-read', 'clipboard-write'], origin=runtime['base_url'])
+            secure = console.context.new_page()
+            secure.on('pageerror', lambda error: errors.append(str(error)))
+            secure.goto(f'{runtime["base_url"]}/profiles/{runtime["profile"].name}/browser')
+            expect(secure.locator('#desktop-status')).to_contain_text('已连接', timeout=20000)
+            assert secure.evaluate('window.isSecureContext') is True
+            secure.locator('#desktop-copy-toggle').click()
+            expect(secure.locator('#desktop-copy-status')).to_contain_text('已复制到本机')
+            assert secure.evaluate('navigator.clipboard.readText()') == multiline
+            secure.close()
+            reconnected.bring_to_front()
+            step('Secure Clipboard API path copied exact Unicode text successfully')
+            reconnected.locator('#desktop-screen canvas').focus()
+            reconnected.keyboard.down('ControlLeft')
+            reconnected.locator('#desktop-reconnect').click()
+            expect(reconnected.locator('#desktop-status')).to_contain_text('已连接', timeout=20000)
+            reconnected.keyboard.up('ControlLeft')
+            _wait_until(lambda: _remote_modifier_mask() == 0, 'modifiers released after reconnect')
+            reconnected.locator('#desktop-screen canvas').focus()
+            reconnected.keyboard.down('ShiftLeft')
+            reconnected.close()
+            _wait_until(lambda: _remote_modifier_mask() == 0, 'held modifier released when closing viewer')
+            step('Reconnect and close released held modifiers without stopping Chrome')
             assert psutil.pid_exists(runtime['pid'])
             assert errors == []
         finally:

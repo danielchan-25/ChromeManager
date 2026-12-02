@@ -106,5 +106,7 @@ def focus_window(pid: int) -> None:
         parts = line.split(None, 4)
         if len(parts) >= 3 and parts[2] == str(pid):
             subprocess.run(['wmctrl', '-ia', parts[0]], timeout=3, check=True)
+            subprocess.run(['wmctrl', '-ir', parts[0], '-b', 'add,maximized_vert,maximized_horz'],
+                           timeout=3, check=True)
             return
     raise OSError('没有找到该实例的 X11 浏览器窗口')

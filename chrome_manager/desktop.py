@@ -12,7 +12,7 @@ import sys
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Form, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from starlette.concurrency import run_in_threadpool
@@ -20,6 +20,7 @@ from starlette.websockets import WebSocketState
 
 from chrome_manager.config import Settings, load_settings
 from chrome_manager.core.profile_manager import ProfileError, ProfileManager
+from chrome_manager.core.desktop_resize import DesktopResizer, DesktopResizeError
 
 
 NOVNC_ROOT = Path('/usr/share/novnc')
@@ -28,6 +29,42 @@ VNC_CHUNK_BYTES = 64 * 1024
 CONNECT_TIMEOUT = 3
 CLOSE_TIMEOUT = 2
 LOGGER = logging.getLogger('chrome_manager.desktop')
+CLIPBOARD_MAX_CHARACTERS = 65536
+CLIPBOARD_TIMEOUT = 3
+
+
+async def _read_clipboard_text() -> str:
+    """Read UTF-8 text with bounded output, time and subprocess lifetime."""
+    process = None
+    try:
+        process = await asyncio.create_subprocess_exec(
+            'xclip', '-selection', 'clipboard', '-out', '-target', 'UTF8_STRING',
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        async with asyncio.timeout(CLIPBOARD_TIMEOUT):
+            try:
+                data = await process.stdout.readexactly(CLIPBOARD_MAX_CHARACTERS * 4 + 1)
+            except asyncio.IncompleteReadError as ended:
+                data = ended.partial
+            if len(data) > CLIPBOARD_MAX_CHARACTERS * 4:
+                raise HTTPException(status_code=413, detail='剪贴板文字超过 65536 字，请缩短后重试')
+            await process.wait()
+        if process.returncode:
+            raise HTTPException(status_code=409, detail='远程剪贴板中没有可读取的文字，请先在浏览器中复制文字')
+        text = data.decode('utf-8')
+        if len(text) > CLIPBOARD_MAX_CHARACTERS:
+            raise HTTPException(status_code=413, detail='剪贴板文字超过 65536 字，请缩短后重试')
+        return text
+    except (OSError, TimeoutError, UnicodeDecodeError) as exc:
+        # Clipboard contents must never appear in logs or error responses.
+        LOGGER.warning('远程剪贴板读取失败（%s）', type(exc).__name__)
+        raise HTTPException(status_code=503, detail='读取远程剪贴板失败，请稍后重试') from None
+    finally:
+        if process is not None and process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            await process.communicate()
 
 
 def _same_origin(origin: str, destination: str) -> bool:
@@ -104,6 +141,7 @@ def mount_desktop(app: FastAPI, settings: Settings, profiles: ProfileManager, *,
     """Mount the viewer and a fixed loopback VNC proxy without browser lifecycle changes."""
     renderer = templates or Jinja2Templates(directory=str(Path(__file__).parent / 'templates'))
     assets_available = NOVNC_ROOT.is_dir()
+    resizer = DesktopResizer()
     if settings.desktop_enabled and assets_available:
         # Distribution noVNC packages may link vendor modules to /usr/share/javascript.
         app.mount('/desktop-assets', StaticFiles(directory=str(NOVNC_ROOT), follow_symlink=True),
@@ -175,10 +213,7 @@ def mount_desktop(app: FastAPI, settings: Settings, profiles: ProfileManager, *,
                 except (OSError, RuntimeError, WebSocketDisconnect):
                     pass
 
-    @app.post('/profiles/{name}/desktop/clipboard')
-    def clipboard(name: str, text: str = Form(..., max_length=65536)) -> dict[str, bool]:
-        # The HTTP management middleware enforces the same-origin mutation policy.
-        # X11 UTF8_STRING preserves Chinese/emoji even with legacy VNC clipboard peers.
+    def require_desktop_profile(name: str) -> int:
         if not settings.desktop_enabled or settings.headless or not assets_available:
             raise HTTPException(status_code=503, detail='远程桌面尚未启用或资源不可用')
         try:
@@ -187,6 +222,29 @@ def mount_desktop(app: FastAPI, settings: Settings, profiles: ProfileManager, *,
             raise HTTPException(status_code=404, detail='实例不存在') from exc
         if profile.status != 'running':
             raise HTTPException(status_code=409, detail='请先启动该浏览器实例')
+        return profile.id
+
+    @app.post('/profiles/{name}/desktop/resize')
+    async def resize_desktop(name: str, width: int = Form(..., ge=160, le=8192),
+                             height: int = Form(..., ge=120, le=8192)) -> JSONResponse:
+        await run_in_threadpool(require_desktop_profile, name)
+        try:
+            size = await run_in_threadpool(resizer.resize, width, height)
+        except DesktopResizeError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+        return JSONResponse(size, headers={'Cache-Control': 'no-store'})
+
+    @app.get('/profiles/{name}/desktop/clipboard')
+    async def read_clipboard(name: str) -> JSONResponse:
+        await run_in_threadpool(require_desktop_profile, name)
+        text = await _read_clipboard_text()
+        return JSONResponse({'text': text}, headers={'Cache-Control': 'no-store'})
+
+    @app.post('/profiles/{name}/desktop/clipboard')
+    def clipboard(name: str, text: str = Form(..., max_length=65536)) -> dict[str, bool]:
+        # The HTTP management middleware enforces the same-origin mutation policy.
+        # X11 UTF8_STRING preserves Chinese/emoji even with legacy VNC clipboard peers.
+        profile_id = require_desktop_profile(name)
         if not text or '\x00' in text:
             raise HTTPException(status_code=400, detail='请输入有效文字')
         try:
@@ -194,7 +252,7 @@ def mount_desktop(app: FastAPI, settings: Settings, profiles: ProfileManager, *,
                            input=text.encode('utf-8'), stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, check=True, timeout=3)
         except (OSError, subprocess.SubprocessError) as exc:
-            LOGGER.warning('桌面文字发送失败（实例 %s，%s）', profile.id, type(exc).__name__)
+            LOGGER.warning('桌面文字发送失败（实例 %s，%s）', profile_id, type(exc).__name__)
             raise HTTPException(status_code=503, detail='文字发送失败，请检查桌面服务及 xclip 组件后重试') from exc
         return {'ready': True}
 
@@ -220,7 +278,7 @@ def main() -> int:
         return 1
     arguments = ['x11vnc', '-display', display, '-auth', authority, '-localhost',
                  '-rfbport', str(settings.desktop_port), '-forever', '-shared', '-nopw',
-                 '-xkb', '-quiet']
+                 '-xkb', '-xrandr', 'resize', '-quiet']
     try:
         os.execvp(arguments[0], arguments)
     except OSError as exc:
