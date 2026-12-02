@@ -47,7 +47,7 @@ th { background: #ddd; font-weight: normal; }
 .instance-select[aria-pressed="true"] { color: #000; font-weight: bold; text-decoration: none; }
 .status-running { color: #008000; }
 .status-starting, .status-stopping, .status-maintenance { color: #795000; }
-.status-failed, .failed, .danger, .health-warning, .error-message { color: #a00; }
+.status-failed, .status-unverified, .failed, .danger, .health-warning, .error-message { color: #a00; }
 .status-stopped { color: #555; }
 .empty-state { padding: 22px 8px; text-align: center; color: #555; }
 .table-footnote { margin-top: 6px; }

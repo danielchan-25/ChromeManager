@@ -13,7 +13,7 @@ import typer
 
 from chrome_manager.config import load_settings, ensure_data_directories, write_default_settings
 from chrome_manager.core.service_lock import service_lock, ServiceAlreadyRunning
-from chrome_manager.exceptions import ChromeManagerError, ExitCode
+from chrome_manager.exceptions import ChromeManagerError, DatabaseError, ExitCode
 from chrome_manager.utils.logger import capture_web_console
 
 app = typer.Typer(no_args_is_help=True, help="启动 ChromeManager 页面。")
@@ -32,8 +32,20 @@ def web(
     """在当前终端启动管理页面，按 Ctrl+C 停止。"""
     try:
         settings = load_settings()
+        if dry_run:
+            from contextlib import closing
+            import sqlite3
+            if settings.database_path.exists():
+                try:
+                    with closing(sqlite3.connect(settings.database_path.as_uri() + '?mode=ro', uri=True)) as db:
+                        if db.execute('PRAGMA quick_check(1)').fetchone() != ('ok',):
+                            raise DatabaseError('数据库完整性检查失败')
+                except sqlite3.Error as exc:
+                    raise DatabaseError('无法读取数据库') from exc
+            typer.echo(f"检查通过：配置和现有数据库可读，管理地址为 http://127.0.0.1:{port}")
+            return
         with service_lock(settings.data_root / 'data'):
-            _run_web(port, dry_run)
+            _run_web(port)
     except ServiceAlreadyRunning as exc:
         typer.echo(str(exc))
         raise typer.Exit(ExitCode.ALREADY_RUNNING) from exc
@@ -42,7 +54,7 @@ def web(
         raise typer.Exit(ExitCode.INVALID_CONFIGURATION) from exc
 
 
-def _run_web(port: int, dry_run: bool) -> None:
+def _run_web(port: int) -> None:
     import uvicorn
 
     from chrome_manager.web import create_app
@@ -55,9 +67,6 @@ def _run_web(port: int, dry_run: bool) -> None:
         raise typer.Exit(ExitCode.INVALID_CONFIGURATION) from exc
 
     local_url = f"http://127.0.0.1:{port}"
-    if dry_run:
-        typer.echo(f"检查通过：ChromeManager 页面可在 {local_url} 启动")
-        return
     typer.echo(f"ChromeManager 页面：{local_url}")
     if settings.bind_address in {"0.0.0.0", "::"}:
         typer.echo(f"局域网访问：http://<本机局域网IP>:{port}（bind_address={settings.bind_address}）")
@@ -144,6 +153,8 @@ def browser_run(profile_id: int):
     profile = next((p for p in manager.list() if p.id == profile_id), None)
     if profile is None:
         raise typer.BadParameter('实例不存在或已删除')
+    if profile.status in {'maintenance', 'stopping'}:
+        raise typer.BadParameter('实例正在维护或停止，暂不可启动')
     port = browser_port(db, profile, True)
     for process in psutil.process_iter(['name']):
         if matches_profile(process, profile.user_data_dir, port):

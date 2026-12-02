@@ -80,6 +80,37 @@ def test_interrupted_restore_is_recovered_on_startup(prepared):
     assert ProfileManager(database, manager.profiles_root).show(profile.name).status == "stopped"
 
 
+def test_interrupted_restore_uses_exact_pending_backup(prepared):
+    database, profile, manager, marker = prepared
+    root = manager._backup_root(profile)
+    stale = root / '20261202-120000-ffffffff'
+    current = root / '20261202-120000-00000000'
+    manager._write_manifest(stale, profile, 'pre-restore')
+    (stale / 'data').mkdir()
+    (stale / 'data/state.txt').write_text('old restore')
+    manager._write_manifest(current, profile, 'pre-restore')
+    marker.parent.rename(current / 'data')
+    (root / '.restore-pending').write_text(current.name)
+    with database.transaction() as connection:
+        connection.execute("UPDATE profiles SET status='maintenance' WHERE id=?", (profile.id,))
+    manager.recover_interrupted()
+    assert marker.read_text() == 'original'
+    assert (stale / 'data/state.txt').read_text() == 'old restore'
+    assert not (root / '.restore-pending').exists()
+
+
+def test_backup_does_not_follow_replaced_profile_backup_root(prepared, tmp_path):
+    _, profile, manager, _ = prepared
+    root = manager._backup_root(profile)
+    outside = tmp_path / 'outside'
+    outside.mkdir()
+    root.parent.mkdir(exist_ok=True)
+    root.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(BackupError, match='符号链接'):
+        manager.backup(profile)
+    assert manager.list(profile) == [] and list(outside.iterdir()) == []
+
+
 def test_page_requires_explicit_restore_confirmation(prepared, tmp_path, monkeypatch):
     database, profile, manager, marker = prepared
     backup_id = manager.backup(profile)

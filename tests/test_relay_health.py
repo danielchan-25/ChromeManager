@@ -1,4 +1,3 @@
-import asyncio
 import json
 import os
 import time
@@ -52,3 +51,10 @@ def test_one_relay_failure_does_not_make_another_port_unready(tmp_path, monkeypa
         status['checked_at'] -= 60
         (tmp_path / 'data/cdp-lan-status.json').write_text(json.dumps(status), encoding='utf-8')
         assert client.get('/api/cdp/9601/health').json()['ready'] is False
+        status['checked_at'] = time.time()
+        status['listeners'] = {'9601': 'false'}
+        (tmp_path / 'data/cdp-lan-status.json').write_text(json.dumps(status), encoding='utf-8')
+        assert client.get('/api/cdp/9601/health').status_code == 503
+        status['listeners'] = None
+        (tmp_path / 'data/cdp-lan-status.json').write_text(json.dumps(status), encoding='utf-8')
+        assert client.get('/api/cdp/9601/health').status_code == 503

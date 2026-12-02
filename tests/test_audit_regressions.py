@@ -1,5 +1,4 @@
 """Behavioral regressions discovered by the host-wide code audit."""
-import json
 import socket
 import sqlite3
 import subprocess
@@ -56,6 +55,18 @@ def test_deleted_snapshot_cannot_launch_browser(profiles, tmp_path, monkeypatch)
     spawn.assert_not_called()
 
 
+def test_stopped_record_cannot_delete_a_profile_with_live_chrome(profiles, monkeypatch):
+    profile = profiles.create('unverified-live', cdp_port=9519)
+    process = Mock(pid=4321)
+    process.name.return_value = 'chrome'
+    process.cmdline.return_value = [
+        f'--user-data-dir={profile.user_data_dir}', '--remote-debugging-port=9519']
+    monkeypatch.setattr('chrome_manager.core.profile_manager.psutil.process_iter', lambda: [process])
+    with pytest.raises(ProfileError, match='仍在运行'):
+        profiles.delete(profile.name)
+    assert profiles.show(profile.name) == profile
+
+
 def test_start_uses_current_metadata_not_stale_snapshot(profiles, tmp_path, monkeypatch):
     p = profiles.create('fresh', cdp_port=9519)
     profiles.update(p.name, project_name=None, platform=None, account_name=None,
@@ -72,6 +83,26 @@ def test_start_uses_current_metadata_not_stale_snapshot(profiles, tmp_path, monk
     assert observed == ['https://example.org']
 
 
+def test_start_rolls_back_ready_process_when_session_write_fails(profiles, tmp_path, monkeypatch):
+    p = profiles.create('rollback-ready', cdp_port=9519)
+    service = ChromeService(profiles.database, Settings(tmp_path, headless=True))
+    process = Mock(pid=psutil.Process().pid)
+    process.poll.return_value = None
+    monkeypatch.setattr(service, 'arguments', lambda *a: ['/bin/true'])
+    monkeypatch.setattr(service, '_wait_for_cdp', lambda *a: None)
+    monkeypatch.setattr('chrome_manager.core.chrome_service.subprocess.Popen', Mock(return_value=process))
+    with profiles.database.transaction() as db:
+        db.execute("CREATE TRIGGER fail_session BEFORE INSERT ON runtime_sessions "
+                   "BEGIN SELECT RAISE(ABORT, 'simulated storage failure'); END")
+    with pytest.raises(ChromeStartError, match='simulated storage failure'):
+        service.start(p)
+    process.terminate.assert_called_once_with()
+    process.wait.assert_called_once_with(timeout=5)
+    assert profiles.show(p.name).status == 'stopped'
+    with profiles.database.read() as db:
+        assert db.execute('SELECT count(*) FROM runtime_sessions').fetchone()[0] == 0
+
+
 def test_stop_claim_blocks_concurrent_stop_and_keeps_state(profiles, monkeypatch):
     p = profiles.create('stopping', cdp_port=9519)
     process = Mock(pid=123)
@@ -83,13 +114,13 @@ def test_stop_claim_blocks_concurrent_stop_and_keeps_state(profiles, monkeypatch
         db.execute('INSERT INTO runtime_sessions(profile_id,pid,process_create_time,cdp_port) VALUES (?,123,1,9519)', (p.id,))
     monkeypatch.setattr('chrome_manager.core.process_manager.psutil.Process', lambda *a: process)
     manager = ProcessManager(profiles.database, 1)
-    def close(pid):
+    def close():
         assert profiles.show(p.name).status == 'stopping'
         with pytest.raises(ProcessStopError):
             manager.stop_profile(p)
         manager.reconcile()
         assert profiles.show(p.name).status == 'stopping'
-    monkeypatch.setattr(manager, '_request_close', close)
+    process.terminate.side_effect = close
     manager.stop_profile(p)
     assert profiles.show(p.name).status == 'stopped'
 
@@ -107,6 +138,63 @@ def test_failed_stop_releases_claim_without_signalling_wrong_process(profiles, m
         manager.stop_profile(p)
     assert profiles.show(p.name).status == 'running'
     process.kill.assert_not_called()
+
+
+@pytest.mark.parametrize('main_pid, matches', [('4321', True), ('0', True), ('4321', False)])
+def test_stop_unregistered_systemd_browser_validates_identity(profiles, tmp_path, monkeypatch, main_pid, matches):
+    profile = profiles.create('replacement', cdp_port=9519)
+    process = Mock(pid=4321)
+    process.name.return_value = 'chrome'
+    process.cmdline.return_value = [
+        f'--user-data-dir={profile.user_data_dir}' + ('' if matches else '-other'),
+        '--remote-debugging-port=20000',
+    ]
+    process.children.return_value = []
+    unit = f'chromemanager-browser@{profile.id}.service'
+    calls = Mock()
+    systemctl = Mock(side_effect=[main_pid, ''] if matches else [main_pid])
+    calls.attach_mock(systemctl, 'systemctl')
+    calls.attach_mock(process, 'process')
+    monkeypatch.setattr('chrome_manager.core.process_manager.systemctl', systemctl)
+    monkeypatch.setattr('chrome_manager.core.process_manager.psutil.Process', Mock(return_value=process))
+    monkeypatch.setattr('chrome_manager.core.process_manager.psutil.process_iter', lambda: [process])
+    probe = Mock(side_effect=TimeoutError('CDP unavailable'))
+    monkeypatch.setattr('chrome_manager.core.process_manager.probe_browser', probe)
+    with profiles.database.transaction() as db:
+        db.execute('UPDATE cdp_ports SET backend_port=20000 WHERE profile_id=?', (profile.id,))
+    manager = ProcessManager(profiles.database, 2, Settings(tmp_path, runtime='systemd'))
+    if matches:
+        manager.stop_profile(profile)
+        stop = calls.mock_calls.index(
+            next(call for call in calls.mock_calls if call.args == ('stop', unit)))
+        assert stop < calls.mock_calls.index(next(call for call in calls.mock_calls if call[0] == 'process.terminate'))
+        process.wait.assert_called_once_with(timeout=2)
+    else:
+        with pytest.raises(ProcessStopError, match='身份不匹配'):
+            manager.stop_profile(profile)
+        systemctl.assert_called_once()
+        process.terminate.assert_not_called()
+    probe.assert_not_called()
+    assert profiles.show(profile.name).status == 'stopped'
+
+
+def test_stop_api_clears_cached_residual_status(tmp_path, monkeypatch):
+    from chrome_manager.core.instance_status import StatusSynchronizer
+    monkeypatch.setenv('CHROME_MANAGER_DATA_ROOT', str(tmp_path))
+    def initialize(sync):
+        sync.unverified_ports = [9519]
+        sync.warning = '检测到仍有 Chrome 进程但 CDP 验证失败：9519'
+    monkeypatch.setattr(StatusSynchronizer, 'start', initialize)
+    app = create_app()
+    manager = ProfileManager(Database(tmp_path / 'data/chrome_manager.db'), tmp_path / 'profiles')
+    profile = manager.create('residual', cdp_port=9519)
+    with TestClient(app) as client:
+        assert client.get('/api/status').json()['instances'][str(profile.id)]['status'] == 'unverified'
+        response = client.post('/profiles/residual/stop', follow_redirects=False)
+        assert response.status_code == 303 and 'error=' not in response.headers['Location']
+        status = client.get('/api/status').json()
+        assert status['instances'][str(profile.id)]['status'] == 'stopped'
+        assert status['warning'] is None
 
 
 @pytest.mark.skipif(sys.platform != 'linux', reason='Linux Chrome singleton symlink')
@@ -151,7 +239,7 @@ def test_invalid_configuration_is_rejected(tmp_path, monkeypatch, config):
 
 
 def test_failed_migration_is_atomic_and_can_retry(tmp_path, monkeypatch):
-    from chrome_manager.db.migrations import v003, v004
+    from chrome_manager.db.migrations import v004
     db = Database(tmp_path / 'data/test.db')
     db.path.parent.mkdir(parents=True)
     connection = sqlite3.connect(db.path)

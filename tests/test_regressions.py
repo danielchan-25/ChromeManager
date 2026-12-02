@@ -225,6 +225,21 @@ def test_cli_only_exposes_web(tmp_path):
     assert runner.invoke(cli_app, ['create', 'demo'], env=environment).exit_code != 0
 
 
+def test_cli_dry_run_does_not_initialize_or_recover_state(tmp_path):
+    data = tmp_path / 'uninitialized'
+    env = {'CHROME_MANAGER_DATA_ROOT': str(data)}
+    runner = CliRunner()
+    assert runner.invoke(cli_app, ['web', '--dry-run'], env=env).exit_code == 0
+    assert not data.exists()
+    database = Database(data / 'data/chrome_manager.db')
+    database.initialize()
+    p = ProfileManager(database, data / 'profiles').create('pending', cdp_port=9511)
+    with database.transaction() as connection:
+        connection.execute("UPDATE profiles SET status='starting' WHERE id=?", (p.id,))
+    assert runner.invoke(cli_app, ['web', '--dry-run'], env=env).exit_code == 0
+    assert ProfileManager(database, data / 'profiles').show(p.name).status == 'starting'
+
+
 def test_state_synchronizer_recovers_after_temporary_error(profiles, monkeypatch):
     synchronizer = StatusSynchronizer(profiles.database, profiles)
     real_refresh = synchronizer.refresh
@@ -257,10 +272,8 @@ def test_stop_requests_graceful_close_first(profiles, monkeypatch):
     process.name.return_value = 'chrome'
     monkeypatch.setattr('chrome_manager.core.process_manager.psutil.Process', Mock(return_value=process))
     manager = ProcessManager(profiles.database, 1)
-    close = Mock()
-    monkeypatch.setattr(manager, '_request_close', close)
     manager.stop_profile(profile)
-    close.assert_called_once_with(process.pid)
+    process.terminate.assert_called_once_with()
     process.kill.assert_not_called()
     assert profiles.show('stop').status == 'stopped'
 
@@ -294,7 +307,7 @@ def test_recover_restarted_browser(profiles, monkeypatch, invalid):
     probe = Mock(side_effect=ValueError('PID mismatch') if invalid == 'pid' else None)
     monkeypatch.setattr('chrome_manager.core.process_manager.probe_browser', probe)
     manager = ProcessManager(profiles.database, 1)
-    manager.recover_restarted([profile])
+    assert manager.recover_restarted([profile]) == ([9511] if invalid in {'pid', 'duplicate'} else [])
     manager.recover_restarted([profile])  # stale snapshot must not create duplicate sessions
     with profiles.database.read() as db:
         sessions = db.execute('SELECT * FROM runtime_sessions WHERE stopped_at IS NULL').fetchall()

@@ -5,7 +5,6 @@ import os
 import re
 from pathlib import Path
 import shutil
-import signal
 import socket
 import subprocess
 import sys
@@ -90,11 +89,6 @@ class SystemdProcess:
 
     def wait(self, timeout=None):
         return self.process.wait(timeout=timeout)
-
-
-def close_process(pid: int) -> int:
-    psutil.Process(pid).send_signal(signal.SIGTERM)
-    return 1
 
 
 def focus_window(pid: int) -> None:

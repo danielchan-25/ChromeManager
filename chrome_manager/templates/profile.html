@@ -10,12 +10,12 @@
 <script src="/static/app.js?v={{ request.state.frontend_revision }}" defer></script>
 </head>
 <body class="console-page">
-{% set status_text = {'running': '运行中', 'stopped': '已停止', 'starting': '启动中', 'stopping': '停止中', 'failed': '启动失败'}.get(profile.status, profile.status) %}
+{% set status_text = {'running': '运行中', 'stopped': '已停止', 'unverified': '进程仍在', 'starting': '启动中', 'stopping': '停止中', 'failed': '启动失败', 'maintenance': '数据维护中'}.get(profile_status, profile_status) %}
 <main class="subpage profile-info-view" data-profile-id="{{ profile.id }}" aria-label="Profile 信息">
   <header class="page-header"><h1>ChromeManager · 实例信息</h1><a class="back-link" href="/?selected={{ profile.name | urlencode }}">返回管理页面</a></header>
   <section class="page-content">
     <h2>{{ display_name }}</h2>
-    <p class="detail-status"><span class="status-lamp {{ 'running' if profile.status in ['running', 'starting'] else ('failed' if profile.status == 'failed' else 'stopped') }}"></span><strong>{{ status_text }}</strong></p>
+    <p class="detail-status"><span class="status-lamp {{ 'running' if profile_status in ['running', 'starting'] else ('failed' if profile_status in ['failed', 'unverified'] else 'stopped') }}"></span><strong>{{ status_text }}</strong></p>
     <p id="profile-refresh-warning" class="health-warning" role="status"></p>
     <section class="readonly-panel">
       <h3>配置说明</h3>

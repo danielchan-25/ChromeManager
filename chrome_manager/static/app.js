@@ -36,7 +36,7 @@ function showModal(panel, focusSelector) {
   if (!panel) return;
   modalReturnFocus = document.activeElement;
   panel.hidden = false;
-  window.requestAnimationFrame(() => panel.querySelector(focusSelector)?.focus());
+  panel.querySelector(focusSelector)?.focus();
 }
 
 function hideModal(panel) {
@@ -51,23 +51,8 @@ function openNewProfilePanel() {
 }
 
 document.getElementById("new-profile-button")?.addEventListener("click", openNewProfilePanel);
-document.querySelectorAll("[data-open-new]").forEach((button) => {
-  button.addEventListener("click", openNewProfilePanel);
-});
-
 document.getElementById("close-new-profile")?.addEventListener("click", () => {
   hideModal(newProfilePanel);
-});
-
-const instanceSearch = document.getElementById("instance-search");
-const instanceCards = Array.from(document.querySelectorAll(".instance-card"));
-
-instanceSearch?.addEventListener("input", () => {
-  const query = instanceSearch.value.trim().toLocaleLowerCase();
-  instanceCards.forEach((card) => {
-    const searchText = (card.dataset.search || "").toLocaleLowerCase();
-    card.hidden = Boolean(query) && !searchText.includes(query);
-  });
 });
 
 document.getElementById("profile-sort")?.addEventListener("change", (event) => {
@@ -88,7 +73,7 @@ const selectedProfileId = document.body.dataset.selectedProfileId;
 let selectedDesktopProfile = desktopProfiles.find((profile) => String(profile.id) === selectedProfileId) || desktopProfiles[0] || null;
 
 const detail = (id) => document.getElementById(id);
-const statusLabels = { running: "运行中", stopped: "已停止", starting: "启动中", stopping: "停止中", failed: "启动失败", maintenance: "数据维护中" };
+const statusLabels = { running: "运行中", stopped: "已停止", unverified: "进程仍在", starting: "启动中", stopping: "停止中", failed: "启动失败", maintenance: "数据维护中" };
 
 function actionPath(profile, action) {
   const path = `/profiles/${encodeURIComponent(profile.name)}/${action}`;
@@ -114,7 +99,7 @@ function renderDesktopDetails() {
   if (!profile) return;
   detail("detail-title").textContent = profile.display_name;
   detail("detail-status").textContent = statusLabels[profile.status] || profile.status;
-  detail("detail-lamp").className = `status-lamp ${["running", "starting"].includes(profile.status) ? "running" : profile.status === "failed" ? "failed" : "stopped"}`;
+  detail("detail-lamp").className = `status-lamp ${["running", "starting"].includes(profile.status) ? "running" : ["failed", "unverified"].includes(profile.status) ? "failed" : "stopped"}`;
   const cdpIndicator = detail("detail-cdp");
   cdpIndicator.hidden = profile.status !== "running";
   cdpIndicator.textContent = profile.cdp_health === "failed" ? "CDP 连接失败" : profile.cdp_health === "ok" ? "CDP 正常" : "CDP 检测中";
@@ -139,7 +124,8 @@ function renderDesktopDetails() {
   detail("edit-link").href = actionPath(profile, "edit");
   detail("profile-link").href = `/profiles/${encodeURIComponent(profile.name)}`;
   const running = profile.status === "running";
-  detail("focus-form").hidden = !running; detail("restart-form").hidden = !running; detail("stop-form").hidden = !running;
+  detail("focus-form").hidden = !running; detail("restart-form").hidden = !running;
+  detail("stop-form").hidden = !running && profile.status !== "unverified";
   const stopped = profile.status === "stopped";
   detail("start-form").hidden = !stopped;
   detail("edit-link").hidden = !stopped; detail("delete-form").hidden = !stopped; detail("backup-form").hidden = !stopped;
@@ -214,8 +200,9 @@ if (desktopProfilesNode) {
         if (runtime) Object.assign(profile, runtime);
         else if (payload.runtime) Object.assign(profile, {pid: null, started_at: null});
         const cdp = payload.cdp?.[String(profile.id)];
-        profile.cdp_health = profile.status !== "running" ? "stopped" : cdp?.pid === profile.pid ? cdp.state : "checking";
-        profile.cdp_reason = profile.status === "running" && cdp?.pid === profile.pid ? cdp.reason || "" : "";
+        const checked = cdp && profile.pid != null && cdp.pid === profile.pid;
+        profile.cdp_health = profile.status !== "running" ? "stopped" : checked ? cdp.state : "checking";
+        profile.cdp_reason = profile.status === "running" && checked ? cdp.reason || "" : "";
       });
       const failedCount = desktopProfiles.filter(profile => profile.status === "running" && profile.cdp_health === "failed").length;
       if (health) health.textContent = [payload.warning, payload.cdp_warning, failedCount ? `${failedCount} 个实例的 CDP 连接失败` : ""].filter(Boolean).join("；");
@@ -297,7 +284,7 @@ if (infoView) {
       const instance = payload.instances?.[infoView.dataset.profileId];
       if (!instance || Date.now() / 1000 - payload.checked_at > 30) throw new Error('Stale status');
       infoView.querySelector('.detail-status strong').textContent = statusLabels[instance.status] || instance.status;
-      infoView.querySelector('.status-lamp').className = `status-lamp ${['running', 'starting'].includes(instance.status) ? 'running' : instance.status === 'failed' ? 'failed' : 'stopped'}`;
+      infoView.querySelector('.status-lamp').className = `status-lamp ${['running', 'starting'].includes(instance.status) ? 'running' : ['failed', 'unverified'].includes(instance.status) ? 'failed' : 'stopped'}`;
       warning.textContent = payload.warning || '';
     } catch {
       warning.textContent = '状态未更新：无法获取最新状态，正在重试';

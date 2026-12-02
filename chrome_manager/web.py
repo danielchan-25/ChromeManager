@@ -103,7 +103,8 @@ def version_info() -> dict[str, object]:
 def same_origin(source: str, destination: str) -> bool:
     def identity(url):
         parsed = urlsplit(url)
-        if parsed.scheme not in {'http', 'https'} or not parsed.hostname or parsed.username or parsed.password:
+        if (parsed.scheme not in {'http', 'https'} or not parsed.hostname
+                or parsed.username is not None or parsed.password is not None or parsed.port == 0):
             raise ValueError('Invalid HTTP origin')
         return parsed.scheme, parsed.hostname, parsed.port or (443 if parsed.scheme == 'https' else 80)
     try:
@@ -152,6 +153,12 @@ def sort_profiles(profile_list: list[object], sort_by: str) -> list[object]:
 
 def display_profile_name(profile: object) -> str:
     return f"{profile.project_name or '未命名项目'} + {profile.platform or '未指定平台'}"
+
+
+def visible_profile_status(profile, unverified_ports: list[int]) -> str:
+    if profile.status == 'stopped' and profile.cdp_port in unverified_ports:
+        return 'unverified'
+    return profile.status
 
 
 def runtime_details(database: Database) -> dict[int, dict[str, object]]:
@@ -260,16 +267,22 @@ def create_app(web_port: int = 8765) -> FastAPI:
             return None
         try:
             status = json.loads((settings.data_root / 'data/cdp-lan-status.json').read_text(encoding='utf-8'))
-            if time.time() - status['checked_at'] > 30:
+            if not isinstance(status, dict):
+                raise ValueError('Invalid relay status')
+            age = time.time() - status['checked_at']
+            if not -5 <= age <= 30:
                 return 'CDP 局域网转发状态已过期，请检查后台同步任务'
             if status.get('error'):
-                return 'CDP 局域网转发异常，请查看 logs/cdp-lan.log'
+                return 'CDP 局域网转发异常，请查看 logs/relay/diagnostics.jsonl'
+            listeners, errors = status.get('listeners', {}), status.get('errors', {})
+            if not isinstance(listeners, dict) or not isinstance(errors, dict):
+                raise ValueError('Invalid listener state')
             if port is not None:
-                if not status.get('listeners', {}).get(str(port), False):
-                    return status.get('errors', {}).get(str(port), 'CDP 公开端口尚未就绪')
+                if listeners.get(str(port)) is not True:
+                    return str(errors.get(str(port)) or 'CDP 公开端口尚未就绪')
             else:
                 expected = [p.cdp_port for p in profiles.list() if p.status == 'running']
-                if status.get('errors') or any(not status.get('listeners', {}).get(str(p), False) for p in expected):
+                if errors or any(listeners.get(str(p)) is not True for p in expected):
                     return 'CDP 局域网监听尚未就绪'
         except (OSError, ValueError, KeyError, TypeError):
             return '无法获取 CDP 局域网转发状态'
@@ -279,7 +292,8 @@ def create_app(web_port: int = 8765) -> FastAPI:
     def current_status(request: Request) -> JSONResponse:
         snapshot = instance_status.snapshot()
         return JSONResponse({**snapshot, "instances": {
-            str(profile.id): {"status": profile.status} for profile in profiles.list()
+            str(profile.id): {"status": visible_profile_status(profile, snapshot["unverified_ports"])}
+            for profile in profiles.list()
         }, "cdp": cdp_monitor.states(), "runtime": runtime_details(database),
             "cdp_warning": cdp_monitor.error() or lan_warning(),
             "frontend_revision": request.state.frontend_revision}, headers={"Cache-Control": "no-store"})
@@ -292,7 +306,8 @@ def create_app(web_port: int = 8765) -> FastAPI:
         runtime = runtime_details(database).get(profile.id)
         state = cdp_monitor.states().get(profile.id)
         result = {'port': port, 'profile_id': profile.id, 'ready': False,
-                  'state': profile.status, 'failed_pages': []}
+                  'state': visible_profile_status(profile, instance_status.snapshot()['unverified_ports']),
+                  'failed_pages': []}
         if profile.status != 'running' or runtime is None:
             return JSONResponse(result, status_code=503, headers={'Cache-Control': 'no-store'})
         if state is None or state['pid'] != runtime['pid']:
@@ -331,12 +346,13 @@ def create_app(web_port: int = 8765) -> FastAPI:
         profile_list = sort_profiles(profiles.list(), sort_by)
         active_runtime = runtime_details(database)
         cdp_states = cdp_monitor.states()
+        unverified_ports = instance_status.snapshot()['unverified_ports']
         desktop_profiles = [
             {
                 "id": profile.id,
                 "name": profile.name,
                 "display_name": display_profile_name(profile),
-                "status": profile.status,
+                "status": visible_profile_status(profile, unverified_ports),
                 "port": profile.cdp_port,
                 "description": profile.description or "暂无描述",
                 "proxy": profile.proxy_url or "直连",
@@ -351,7 +367,7 @@ def create_app(web_port: int = 8765) -> FastAPI:
                     if profile.id in cdp_states and cdp_states[profile.id]["pid"] == active_runtime.get(profile.id, {}).get("pid")
                     else ""
                 ),
-                "backups": backups.list(profile) if profile.status == "stopped" else [],
+                "backups": backups.list(profile) if visible_profile_status(profile, unverified_ports) == "stopped" else [],
             }
             for profile in profile_list
         ]
@@ -402,7 +418,10 @@ def create_app(web_port: int = 8765) -> FastAPI:
             profile = profiles.show(name)
         except ProfileError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        return templates.TemplateResponse(request, "profile.html", {"profile": profile})
+        return templates.TemplateResponse(request, "profile.html", {
+            "profile": profile,
+            "profile_status": visible_profile_status(profile, instance_status.snapshot()['unverified_ports']),
+        })
 
     @app.get("/profiles/{name}/edit", response_class=HTMLResponse)
     def edit_profile_page(request: Request, name: str) -> HTMLResponse:
@@ -465,6 +484,7 @@ def create_app(web_port: int = 8765) -> FastAPI:
         try:
             profile = profiles.show(name)
             processes.stop_profile(profile)
+            instance_status.confirm_stopped(profile.cdp_port)
         except (ProfileError, ProcessStopError) as exc:
             return error_redirect(str(exc), selected or name)
         return home_redirect(selected or name)

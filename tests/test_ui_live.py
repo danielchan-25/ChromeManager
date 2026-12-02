@@ -1,5 +1,4 @@
 """Opt-in real-browser regression tests against an intercepted isolated console."""
-import json
 import os
 import shutil
 import sys
@@ -180,6 +179,37 @@ def test_console_update_notice_preserves_pending_form_choices(console):
     expect(consent).to_be_checked()
     assert navigations == []
     assert errors == []
+
+
+def test_status_poll_handles_running_instance_without_runtime_or_cdp(console):
+    from playwright.sync_api import expect
+    page, _, errors, first, _ = console
+    page.route('**/api/status', lambda route: route.fulfill(json={
+        'instances': {str(first.id): {'status': 'running'}}, 'cdp': {str(first.id): {'pid': None, 'state': 'ok'}},
+    }))
+    with page.expect_response('**/api/status'):
+        page.clock.fast_forward(10000)
+    expect(page.locator('#detail-cdp')).to_have_text('CDP 检测中')
+    expect(page.locator('#data-status')).to_have_text('每 10 秒自动刷新')
+    assert errors == []
+
+
+def test_residual_browser_has_stop_action_until_confirmed_stopped(console):
+    from playwright.sync_api import expect
+    page, actions, errors, first, _ = console
+    status = {'instances': {str(first.id): {'status': 'unverified'}}, 'cdp': {}, 'runtime': {}}
+    page.route('**/api/status', lambda route: route.fulfill(json=status))
+    with page.expect_response('**/api/status'):
+        page.clock.fast_forward(10000)
+    expect(page.locator('#detail-status')).to_have_text('进程仍在')
+    expect(page.locator('#start-form')).to_be_hidden()
+    expect(page.locator('#stop-button')).to_be_visible()
+    status['instances'][str(first.id)]['status'] = 'stopped'
+    with page.expect_response('**/api/status'):
+        page.clock.fast_forward(10000)
+    expect(page.locator('#detail-status')).to_have_text('已停止')
+    expect(page.locator('#stop-form')).to_be_hidden()
+    assert not actions and not errors
 
 
 def test_edit_page_update_notice_preserves_unsaved_input(console):

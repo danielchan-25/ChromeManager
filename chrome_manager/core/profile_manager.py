@@ -7,8 +7,10 @@ import sqlite3
 from itertools import chain
 from urllib.parse import urlsplit
 from pathlib import Path
+import psutil
 
 from chrome_manager.core.chrome_service import is_port_available
+from chrome_manager.core.linux_runtime import matches_profile
 from chrome_manager.db.database import Database
 from chrome_manager.db.repository import Profile, ProfileRepository
 from chrome_manager.utils.audit import profile_operation
@@ -142,6 +144,11 @@ class ProfileManager:
                 raise ProfileError(f"未找到 Profile「{name}」")
             if profile.status != "stopped":
                 raise ProfileError("请先停止 Profile，再执行删除")
+            port = connection.execute('SELECT COALESCE(backend_port, port) FROM cdp_ports WHERE profile_id=?',
+                                      (profile.id,)).fetchone()
+            if port and any(matches_profile(process, profile.user_data_dir, port[0])
+                            for process in psutil.process_iter()):
+                raise ProfileError("检测到该实例的 Chrome 进程仍在运行，无法删除")
             if self.runtime == 'systemd':
                 from chrome_manager.core.linux_runtime import systemctl, unit_name
                 import subprocess

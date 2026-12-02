@@ -1,4 +1,3 @@
-import sqlite3
 import pytest
 
 from chrome_manager.config import Settings

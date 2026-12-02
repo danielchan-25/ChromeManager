@@ -9,7 +9,7 @@
 <script src="/static/app.js?v={{ request.state.frontend_revision }}" defer></script>
 </head>
 <body class="console-page" data-selected-profile-id="{{ selected_profile_id or '' }}">
-{% set status_labels = {'running': '运行中', 'stopped': '已停止', 'starting': '启动中', 'stopping': '停止中', 'failed': '启动失败', 'maintenance': '数据维护中'} %}
+{% set status_labels = {'running': '运行中', 'stopped': '已停止', 'unverified': '进程仍在', 'starting': '启动中', 'stopping': '停止中', 'failed': '启动失败', 'maintenance': '数据维护中'} %}
 <main class="workspace" aria-label="ChromeManager 管理控制台">
   <section class="instances-column">
     <header class="page-header">
@@ -20,7 +20,7 @@
     <section class="summary-strip" aria-label="状态概览">
       <span>实例 <b id="summary-total">{{ profiles|length }}</b></span>
       <span>运行中 <b id="summary-running">{{ profiles | selectattr('status', 'equalto', 'running') | list | length }}</b></span>
-      <span>已停止 <b id="summary-stopped">{{ profiles | selectattr('status', 'equalto', 'stopped') | list | length }}</b></span>
+      <span>已停止 <b id="summary-stopped">{{ desktop_profiles | selectattr('status', 'equalto', 'stopped') | list | length }}</b></span>
     </section>
 
     {% if request.query_params.get('error') %}<p class="message error-message" role="alert">{{ request.query_params.get('error') }}</p>{% endif %}

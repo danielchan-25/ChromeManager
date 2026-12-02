@@ -18,6 +18,7 @@ from chrome_manager.db.repository import Profile
 from chrome_manager.utils.audit import profile_operation, step
 
 _BACKUP_ID = re.compile(r"\d{8}-\d{6}-[0-9a-f]{8}\Z")
+_PENDING_RESTORE = ".restore-pending"
 
 
 class BackupError(RuntimeError):
@@ -32,7 +33,7 @@ class BackupManager:
 
     def _source(self, profile: Profile) -> Path:
         source = Path(profile.user_data_dir)
-        if (source.is_symlink() or source.name != "User Data"
+        if (source.is_symlink() or source.parent.is_symlink() or source.name != "User Data"
                 or source.resolve().parent.parent != self.profiles_root):
             raise BackupError("Profile 数据目录不在受管范围内")
         return source
@@ -41,12 +42,17 @@ class BackupManager:
         return self.backups_root / str(profile.id)
 
     @staticmethod
+    def _validate_root(root: Path) -> None:
+        if root.is_symlink():
+            raise BackupError("备份目录不能是符号链接")
+
+    @staticmethod
     def _new_id() -> str:
         return datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid4().hex[:8]
 
     def list(self, profile: Profile) -> list[dict[str, str]]:
         root = self._backup_root(profile)
-        if not root.is_dir():
+        if root.is_symlink() or not root.is_dir():
             return []
         backups = []
         for item in root.iterdir():
@@ -105,6 +111,7 @@ class BackupManager:
             if not source.is_dir():
                 raise BackupError("Profile 数据目录不存在")
             root = self._backup_root(profile)
+            self._validate_root(root)
             root.mkdir(parents=True, exist_ok=True)
             backup_id = self._new_id()
             stage = root / f".{backup_id}.tmp"
@@ -133,6 +140,7 @@ class BackupManager:
         self._claim(profile)
         stage = self.profiles_root / f".restore-{profile.id}-{uuid4().hex[:8]}"
         previous: Path | None = None
+        pending = self._backup_root(profile) / _PENDING_RESTORE
         try:
             self._assert_not_running(source)
             if not source.is_dir():
@@ -143,6 +151,10 @@ class BackupManager:
             self._assert_not_running(source)
             previous = self._backup_root(profile) / self._new_id()
             self._write_manifest(previous, profile, "pre-restore")
+            # Record the exact rollback directory before moving the original.
+            # Sorting timestamp names is ambiguous when restores share a second.
+            with pending.open("x", encoding="ascii") as reference:
+                reference.write(previous.name)
             with step('backup.restore.preserve_current', backup_id=previous.name):
                 source.rename(previous / "data")
             try:
@@ -164,6 +176,7 @@ class BackupManager:
                     shutil.rmtree(stage)
             finally:
                 if source.exists():
+                    pending.unlink(missing_ok=True)
                     self._release(profile)
                 else:
                     logging.getLogger("chrome_manager.backup").error(
@@ -179,26 +192,44 @@ class BackupManager:
             source = Path(row["user_data_dir"])
             if not source.is_absolute():
                 source = self.profiles_root.parent / source
-            if not source.exists():
-                root = self.backups_root / str(row["id"])
-                candidates = sorted(root.glob("*/data"), reverse=True) if root.exists() else []
-                for candidate in candidates:
-                    try:
-                        manifest = json.loads((candidate.parent / "manifest.json").read_text(encoding="utf-8"))
-                    except (OSError, ValueError):
-                        continue
-                    if (isinstance(manifest, dict) and not candidate.is_symlink() and not candidate.parent.is_symlink()
-                            and manifest.get("profile_id") == row["id"] and manifest.get("profile_name") == row["name"]
-                            and manifest.get("kind") == "pre-restore"):
-                        candidate.rename(source)
-                        logging.getLogger("chrome_manager.backup").warning(
-                            "实例 %s 的中断恢复已回滚到原数据", row["id"]
-                        )
-                        break
-            if source.exists():
-                with self.database.transaction() as connection:
-                    connection.execute("UPDATE profiles SET status='stopped' WHERE id=? AND status='maintenance'", (row["id"],))
-            else:
-                logging.getLogger("chrome_manager.backup").error(
-                    "实例 %s 的数据目录缺失，已保持维护状态，请人工检查备份", row["id"]
-                )
+            root = self.backups_root / str(row["id"])
+            pending = root / _PENDING_RESTORE
+            try:
+                self._validate_root(root)
+                if (source.is_symlink() or source.parent.is_symlink() or source.name != "User Data"
+                        or source.resolve().parent.parent != self.profiles_root):
+                    raise BackupError("待恢复目录不在受管范围内")
+                if not source.is_dir():
+                    if pending.is_symlink():
+                        raise BackupError("恢复指针不能是符号链接")
+                    if pending.exists():
+                        with pending.open(encoding="ascii") as reference:
+                            name = reference.read(32)
+                        candidates = [root / name / "data"] if _BACKUP_ID.fullmatch(name) else []
+                    else:
+                        candidates = root.glob("*/data")
+                    valid = []
+                    for candidate in candidates:
+                        if (not _BACKUP_ID.fullmatch(candidate.parent.name) or candidate.is_symlink()
+                                or candidate.parent.is_symlink() or not candidate.is_dir()):
+                            continue
+                        manifest_path = candidate.parent / "manifest.json"
+                        if manifest_path.is_symlink():
+                            continue
+                        try:
+                            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                        except (OSError, ValueError):
+                            continue
+                        if (isinstance(manifest, dict) and manifest.get("profile_id") == row["id"]
+                                and manifest.get("profile_name") == row["name"] and manifest.get("kind") == "pre-restore"):
+                            valid.append(candidate)
+                    if len(valid) != 1:
+                        raise BackupError("无法唯一确定恢复前数据，请人工检查备份")
+                    valid[0].rename(source)
+                    logging.getLogger("chrome_manager.backup").warning("实例 %s 的中断恢复已回滚到原数据", row["id"])
+                pending.unlink(missing_ok=True)
+            except (OSError, ValueError, BackupError):
+                logging.getLogger("chrome_manager.backup").exception("实例 %s 的中断恢复需人工处理", row["id"])
+                continue
+            with self.database.transaction() as connection:
+                connection.execute("UPDATE profiles SET status='stopped' WHERE id=? AND status='maintenance'", (row["id"],))

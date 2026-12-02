@@ -15,8 +15,7 @@ from urllib.parse import quote
 import psutil
 import websocket
 
-from chrome_manager.config import DEFAULT_DATA_ROOT, Settings
-from chrome_manager.core.profile_info_extension import ProfileInfoExtension
+from chrome_manager.config import Settings
 from chrome_manager.core.cdp import probe_browser
 from chrome_manager.core.cdp_ports import browser_port
 from chrome_manager.core.linux_runtime import SystemdProcess
@@ -97,6 +96,16 @@ class ChromeService:
                 created_at = psutil.Process(process.pid).create_time()
             with step('browser.start.wait_for_cdp', browser_pid=process.pid):
                 self._wait_for_cdp(internal_port, self.settings.startup_timeout, process.pid)
+            with step('browser.start.record_running', browser_pid=process.pid), self.database.transaction() as connection:
+                changed = connection.execute(
+                    "UPDATE profiles SET status='running' WHERE id=? AND status='starting' AND is_deleted=0",
+                    (profile.id,),
+                ).rowcount
+                if not changed:
+                    raise ChromeStartError('实例启动状态已改变，请刷新后重试')
+                connection.execute("INSERT INTO runtime_sessions(profile_id,pid,process_create_time,cdp_port,started_at) VALUES (?,?,?,?,CURRENT_TIMESTAMP)", (profile.id, process.pid, created_at, internal_port))
+                connection.execute("UPDATE cdp_ports SET last_pid=?,last_started_at=CURRENT_TIMESTAMP WHERE profile_id=?", (process.pid, profile.id))
+                connection.execute("INSERT INTO events(profile_id,event_type,message) VALUES (?,'chrome_started',?)", (profile.id, f'Linux Chrome started with PID {process.pid}'))
         except Exception as exc:
             try:
                 if process is not None and process.poll() is None:
@@ -106,18 +115,17 @@ class ChromeService:
                     except (subprocess.TimeoutExpired, psutil.TimeoutExpired):
                         process.kill()
                         process.wait(timeout=5)
-            finally:
+            except (OSError, subprocess.SubprocessError, psutil.Error):
+                logging.getLogger('chrome_manager.lifecycle').exception('启动回滚未能结束实例 %s 的进程', profile.id)
+            try:
                 with self.database.transaction() as connection:
-                    connection.execute("UPDATE profiles SET status='stopped' WHERE id=?", (profile.id,))
+                    connection.execute("UPDATE profiles SET status='stopped' WHERE id=? AND status='starting'", (profile.id,))
                     connection.execute("INSERT INTO events(profile_id,event_type,message) VALUES (?,'chrome_start_failed',?)", (profile.id, f'{type(exc).__name__}: {exc}'))
+            except Exception:
+                logging.getLogger('chrome_manager.lifecycle').exception('无法写入实例 %s 的启动回滚状态', profile.id)
             logging.getLogger('chrome_manager.lifecycle').exception('Linux Chrome 启动失败：实例 %s', profile.id)
             raise ChromeStartError(f'Chrome 启动失败：{exc}') from exc
 
-        with step('browser.start.record_running', browser_pid=process.pid), self.database.transaction() as connection:
-            connection.execute("UPDATE profiles SET status='running' WHERE id=?", (profile.id,))
-            connection.execute("INSERT INTO runtime_sessions(profile_id,pid,process_create_time,cdp_port,started_at) VALUES (?,?,?,?,CURRENT_TIMESTAMP)", (profile.id, process.pid, created_at, internal_port))
-            connection.execute("UPDATE cdp_ports SET last_pid=?,last_started_at=CURRENT_TIMESTAMP WHERE profile_id=?", (process.pid, profile.id))
-            connection.execute("INSERT INTO events(profile_id,event_type,message) VALUES (?,'chrome_started',?)", (profile.id, f'Linux Chrome started with PID {process.pid}'))
         return process.pid
 
     def arguments(self, profile: Profile, internal_port: int) -> list[str]:
@@ -126,7 +134,6 @@ class ChromeService:
             raise ChromeStartError('有界面模式需要 DISPLAY；请启动固定显示服务，或配置 browser.headless=true')
         if os.name == 'posix' and hasattr(os, 'geteuid') and os.geteuid() == 0 and self.settings.sandbox:
             raise ChromeStartError('请以普通用户运行 Chrome；不要以 root 启动生产服务')
-        extension_path = ProfileInfoExtension.prepare(profile)
         arguments = [
             str(chrome_path),
             f"--user-data-dir={profile.user_data_dir}",
@@ -134,6 +141,7 @@ class ChromeService:
             f"--remote-debugging-port={internal_port}",
             "--no-first-run",
             "--no-default-browser-check",
+            "--disable-background-mode",
             "--new-window",
             "--start-minimized",
             "--disable-background-timer-throttling",
@@ -141,7 +149,6 @@ class ChromeService:
             "--disable-renderer-backgrounding",
             "--enable-logging",
             f"--log-file={self.settings.data_root / 'logs' / 'profiles' / str(profile.id) / 'chrome_debug.log'}",
-            f"--load-extension={extension_path}",
         ]
         if profile.proxy_url:
             arguments.append(f"--proxy-server={profile.proxy_url}")

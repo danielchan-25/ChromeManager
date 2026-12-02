@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from chrome_manager.config import Settings, load_settings
-from chrome_manager.core.chrome_service import ChromeService, ChromeStartError
+from chrome_manager.core.chrome_service import ChromeService
 from chrome_manager.core.profile_manager import ProfileManager
 from chrome_manager.db.database import Database
 from chrome_manager.exceptions import ConfigurationError

@@ -1,4 +1,3 @@
-from chrome_manager.config import Settings
 from chrome_manager.core.process_manager import ProcessManager
 from chrome_manager.core.profile_manager import ProfileManager
 from chrome_manager.db.database import Database

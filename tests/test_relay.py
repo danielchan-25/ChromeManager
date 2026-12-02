@@ -86,3 +86,40 @@ def test_one_occupied_port_does_not_break_other_profiles_and_recovers(tmp_path):
             occupied.close()
             await cleanup(daemon)
     asyncio.run(exercise())
+
+
+def test_disabling_relay_closes_listener_and_existing_stream(tmp_path, monkeypatch):
+    async def exercise():
+        async def backend(reader, writer):
+            try:
+                writer.write(b'ready')
+                await writer.drain()
+                await reader.read()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        upstream = await asyncio.start_server(backend, '127.0.0.1', 0)
+        daemon = relay(tmp_path)
+        public = free_port()
+        target = Target(public, upstream.sockets[0].getsockname()[1], 123)
+        with monkeypatch.context() as patch:
+            patch.setattr(daemon, 'desired', lambda: ({public: target}, {}))
+            await daemon.sync()
+        reader, writer = await asyncio.open_connection('127.0.0.1', public)
+        try:
+            assert await asyncio.wait_for(reader.readexactly(5), 2) == b'ready'
+            daemon.settings = replace(daemon.settings, relay_enabled=False)
+            def patch_db():
+                raise AssertionError('disabled relay queried profiles')
+            monkeypatch.setattr(daemon.database, 'read', patch_db)
+            await asyncio.wait_for(daemon.sync(), 3)
+            assert await asyncio.wait_for(reader.read(), 2) == b''
+            assert not daemon.servers and not daemon.connections
+        finally:
+            writer.close()
+            await writer.wait_closed()
+            await cleanup(daemon)
+            upstream.close()
+            await upstream.wait_closed()
+    asyncio.run(exercise())

@@ -11,6 +11,10 @@ from chrome_manager.core.log_rotation import ProfileLogRotator
 from chrome_manager.utils.audit import operation
 
 
+def _unverified_warning(ports: list[int]) -> str | None:
+    return ('检测到仍有 Chrome 进程但 CDP 验证失败：' + '、'.join(map(str, ports))) if ports else None
+
+
 class StatusSynchronizer:
     """Reconcile browser lifecycle state; retain only the last check's outcome."""
 
@@ -20,6 +24,7 @@ class StatusSynchronizer:
         self.lock = Lock()
         self.checked_at = 0.0
         self.warning = None
+        self.unverified_ports: list[int] = []
         self.stop_event = Event()
         self.thread = None
         self.log_rotator = ProfileLogRotator(self.processes.settings)
@@ -29,10 +34,11 @@ class StatusSynchronizer:
         with operation('instances.synchronize', level=logging.DEBUG):
             self.processes.reconcile()
             profile_list = self.profiles.list()
-            self.processes.recover_restarted(profile_list)
+            unverified = self.processes.recover_restarted(profile_list)
         with self.lock:
             self.checked_at = time.time()
-            self.warning = None
+            self.unverified_ports = unverified
+            self.warning = _unverified_warning(unverified)
         # File maintenance is independent from lifecycle health. In particular,
         # a full/unwritable log directory must not make live browsers look stale.
         now = time.monotonic()
@@ -45,12 +51,22 @@ class StatusSynchronizer:
 
     def snapshot(self):
         with self.lock:
-            return {'checked_at': self.checked_at, 'warning': self.warning}
+            return {'checked_at': self.checked_at, 'warning': self.warning,
+                    'unverified_ports': self.unverified_ports.copy()}
 
     def record_error(self):
         with self.lock:
             self.warning = '实例状态更新失败，正在重试'
         logging.getLogger('chrome_manager.lifecycle').exception(self.warning)
+
+    def confirm_stopped(self, port: int | None) -> None:
+        with self.lock:
+            if port not in self.unverified_ports:
+                return
+            previous = _unverified_warning(self.unverified_ports)
+            self.unverified_ports.remove(port)
+            if self.warning == previous:
+                self.warning = _unverified_warning(self.unverified_ports)
 
     def start(self):
         if self.thread is not None:

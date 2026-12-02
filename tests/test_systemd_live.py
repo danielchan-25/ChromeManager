@@ -104,6 +104,33 @@ def test_real_systemd_web_restart_preserves_browser_and_cdp_connection(tmp_path)
             response = client.post(f'/profiles/{p.name}/stop')
             assert response.status_code == 303 and 'error=' not in response.headers.get('location', '')
             assert profiles.show(p.name).status == 'stopped'
+
+            # A systemd-started Chrome can be alive before the manager has
+            # successfully reattached it. Explicit stop must still work.
+            ctl('stop', web)
+            ctl('start', browser)
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                pid = int(ctl('show', browser, '-p', 'MainPID', '--value').stdout.strip())
+                if pid and Path(f'/proc/{pid}/comm').read_text().strip() == 'chrome':
+                    break
+                time.sleep(.1)
+            else:
+                pytest.fail('Unregistered Chrome did not start')
+            from chrome_manager.core.process_manager import ProcessManager
+            from chrome_manager.config import load_settings
+            # Use the disposable prefix only for this direct lifecycle call.
+            old_prefix = os.environ.get('CHROME_MANAGER_UNIT_PREFIX')
+            os.environ['CHROME_MANAGER_UNIT_PREFIX'] = prefix
+            try:
+                assert profiles.show(p.name).status == 'stopped'
+                ProcessManager(db, 5, load_settings(root)).stop_profile(profiles.show(p.name))
+            finally:
+                if old_prefix is None:
+                    os.environ.pop('CHROME_MANAGER_UNIT_PREFIX', None)
+                else:
+                    os.environ['CHROME_MANAGER_UNIT_PREFIX'] = old_prefix
+            assert ctl('show', browser, '-p', 'MainPID', '--value').stdout.strip() == '0'
     finally:
         if connection:
             connection.close()

@@ -31,10 +31,13 @@ class CdpRelay:
         self.interval = interval
         self.servers: dict[int, tuple[Target, asyncio.Server]] = {}
         self.connections: set[asyncio.Task] = set()
+        self.connection_targets: dict[asyncio.Task, Target] = {}
         self.stop_event = asyncio.Event()
         self.last_errors: dict[str, str] = {}
 
     def desired(self) -> tuple[dict[int, Target], dict[str, str]]:
+        if not self.settings.relay_enabled:
+            return {}, {}
         with self.database.read() as db:
             profiles = ProfileRepository(self.settings.data_root).list_active(db)
             sessions = {r['profile_id']: r for r in db.execute(
@@ -65,6 +68,7 @@ class CdpRelay:
     async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, target: Target):
         task = asyncio.current_task()
         self.connections.add(task)
+        self.connection_targets[task] = target
         upstream = None
         copies = []
         counts = [0, 0]
@@ -102,17 +106,26 @@ class CdpRelay:
                     except (OSError, TimeoutError):
                         pass
             self.connections.discard(task)
+            self.connection_targets.pop(task, None)
             event('relay.connection.closed', port=target.public, backend_port=target.backend,
                   bytes_to_browser=counts[0], bytes_from_browser=counts[1])
 
     async def sync(self):
         desired, errors = await asyncio.to_thread(self.desired)
+        retired = []
         for port, (target, server) in list(self.servers.items()):
             if desired.get(port) != target:
                 server.close()
-                await server.wait_closed()
+                retired.append(server)
                 del self.servers[port]
                 event('relay.listener.removed', level=logging.INFO, port=port)
+        stale = [task for task, target in self.connection_targets.items() if desired.get(target.public) != target]
+        for task in stale:
+            task.cancel()
+        if stale:
+            await asyncio.gather(*stale, return_exceptions=True)
+        for server in retired:
+            await server.wait_closed()
         for port, target in desired.items():
             if port in self.servers:
                 continue
@@ -153,10 +166,11 @@ class CdpRelay:
         finally:
             for _, server in self.servers.values():
                 server.close()
-                await server.wait_closed()
             for task in list(self.connections):
                 task.cancel()
             if self.connections:
                 await asyncio.gather(*list(self.connections), return_exceptions=True)
+            for _, server in self.servers.values():
+                await server.wait_closed()
             self.servers.clear()
             self.status({'checked_at': int(time.time()), 'service': 'stopped', 'error': '转发服务已停止', 'listeners': {}})
